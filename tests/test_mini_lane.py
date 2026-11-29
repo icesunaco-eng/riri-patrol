@@ -663,7 +663,19 @@ class ReviewFixTests(Base):
                 self.assertFalse(out.get('final_signal'))
 
     def test_m5_ledger_must_be_the_official_one(self):
+        # 2026-11-29 の段1の直し（C）：正式な台帳でない行は台帳の行として写さない（M5 のまま）。
+        # 案件がちょうど1つに決まっていれば欠けにはしない（台帳にない案件も読むだけで動ける）。
         self.notion.parent = {'type': 'data_source_id', 'data_source_id': '0' * 32}
+        r = self.take(req())
+        self.tick(r)
+        rec = self.store().all_runs()[0]
+        self.assertNotIn('ledger_row', rec['materials'])
+        self.assertNotIn('ledger_row', rec['missing_always'])
+        self.assertEqual((rec['plan']['row'], rec['plan']['kind']), (3, '通常（読むだけ）'))
+
+    def test_m5_ledger_still_required_when_no_case_is_found(self):
+        self.notion.parent = {'type': 'data_source_id', 'data_source_id': '0' * 32}
+        (self.home / 'みに' / '案件' / '設計' / 'AGENTS.md').write_text('- NotionページID: `' + 'f' * 32 + '`\n')
         r = self.take(req())
         self.tick(r)
         rec = self.store().all_runs()[0]
