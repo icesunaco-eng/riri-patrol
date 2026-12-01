@@ -74,6 +74,22 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(RequestIncomplete):
             parse_reports([block(text)], expected_reporter='かれん')
 
+    def test_report_summary_retains_indented_bullets_and_numbered_steps(self):
+        text = ('【完了報告】\n依頼ID：💚20261201-8\n報告した子：みに\n結果：完了\n'
+                'やったこと：\n  ・検証：確認した\n・依頼ID：控えを照合した\n1. 手順：照合した\n'
+                '２．日本語の手順：確認した\n'
+                '証拠：控え\n次にやること：結果を共有する')
+        report, = parse_reports([block(text)], expected_reporter='みに')
+        self.assertEqual(report.id, '💚20261201-8')
+        self.assertEqual(report.summary, '  ・検証：確認した\n・依頼ID：控えを照合した\n1. 手順：照合した\n'
+                                         '２．日本語の手順：確認した')
+
+    def test_unmarked_report_fields_inside_summary_still_count_as_fields(self):
+        text = ('【完了報告】\n依頼ID：💚20261201-8\n報告した子：みに\n結果：完了\n'
+                'やったこと：\n  ・検証：確認した\n  結果：一部完了')
+        with self.assertRaises(RequestIncomplete):
+            parse_reports([block(text)], expected_reporter='みに')
+
     def test_truncated_reports_fail_closed_but_templates_do_not(self):
         for text in [
             '【完了報告】',

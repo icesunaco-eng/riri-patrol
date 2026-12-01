@@ -10,11 +10,13 @@ D 変えて採用（設計案のみ）：この PR では作業先を読まな�
 E 採用：代筆の箇条書きの先頭の記号を1つにする。番号付きの手順・入れ子・本文中の記号は壊さない。
 """
 from dataclasses import replace
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from riri import mini_lane as lane
+from riri import mini_lane as lane, mini_supervisor
 from riri.mini_plan import (PAGE_FIELD_EXTRA_URL, PAGE_FIELD_MANY, PAGE_FIELD_NO_ID, find_case, page_field_id,
                            page_field_problem)
 from riri.parse import parse_reports, parse_requests
@@ -279,10 +281,10 @@ class ReviewPageFieldTests(unittest.TestCase):
             self.assertEqual(page_field_id(value), (PID, None), value)
             self.assertIsNone(page_field_problem(value), value)
 
-    def test_a_peeked_page_in_the_query_is_another_page(self):
-        # ?p= は「開いたページ」。パスのページと違えば2つのページとして止める（黙ってどちらかを選ばない）
+    def test_the_page_in_the_query_does_not_count_as_a_second_url(self):
+        # 💚20261201-8: 入口(B)の案件IDはパスの末尾だけで決まる。
         self.assertEqual(page_field_id('https://www.notion.so/Title-' + PID + '?p=' + OTHER + '&pm=s'),
-                         (None, PAGE_FIELD_MANY))
+                         (PID, None))
         self.assertEqual(page_field_id('https://www.notion.so/Title-' + PID + '?p=' + HYPHENS.upper()), (PID, None))
 
     def test_an_extra_url_is_named_in_any_order(self):
@@ -330,6 +332,37 @@ class FlakyLedgerNotion(PagedNotion):
 
 
 class ReviewFlowTests(Stage1FlowTests):
+    def test_an_unreadable_candidate_requires_a_person_even_with_a_ledger_row(self):
+        inaccessible = self.home / 'みに' / '案件' / '別候補'
+        inaccessible.mkdir()
+        agents = inaccessible / 'AGENTS.md'
+        agents.write_text(f'NotionページID: {OTHER}\n')
+        r = self.take(page_request(1, URL))
+
+        def deny_agents(operation):
+            def with_permissions(path, *args, **kwargs):
+                if Path(path) == agents:
+                    raise PermissionError(str(path))
+                return operation(path, *args, **kwargs)
+            return with_permissions
+
+        with patch('os.lstat', deny_agents(os.lstat)), patch('os.open', deny_agents(os.open)):
+            self.tick(r)
+        rec = self.first()
+        self.assertIn('ledger_row', rec['materials'])
+        self.assertEqual((rec['case']['kind'], rec['plan']['row'], rec['plan']['read']), ('unreadable', 2, []))
+        self.assertIn('読めない', rec['plan']['detail'])
+        self.assertIn('みにかたかむねに返す', rec['plan']['detail'])
+        self.assertIn('りりの判定：' + rec['plan']['detail'], self.prompt(rec))
+
+    def test_use_material_raw_url_followed_by_prose_punctuation(self):
+        req = request_text() + '使うもの：参照（https://app.notion.com/p/' + OTHER + '）。\n'
+        r = self.take(parse_requests([block(req, 'request-1')])[0])
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual((rec['plan']['row'], rec['missing_always']), (3, []))
+        self.assertIn('use_0', rec['materials'])
+
     """指摘1（流れ）・指摘2（X4 で欠けた理由だけが変わる）・提案1・提案2。"""
 
     def launch_and_report(self, r):
@@ -349,6 +382,18 @@ class ReviewFlowTests(Stage1FlowTests):
         rec = self.first()
         self.assertEqual((rec['plan']['row'], rec['missing_always']), (3, []))
         self.assertEqual(set(self.notion.page_reads), {PID})
+
+    def test_alternate_spellings_with_tabs_keep_the_source_reference_canonical(self):
+        # 💚20261201-8: the original field is kept in the request snapshot, not the prompt's path list.
+        field = URL + '\t／' + SAME_PAGE_OTHER_HOST
+        r = self.take(page_request(1, field))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual((rec['state'], rec['plan']['row']), ('spawning', 3))
+        self.assertEqual(rec['fields']['案件ページ'], field)
+        self.assertIn('case_page（元：' + URL + '）', self.prompt(rec))
+        request_copy = Path(rec['run_dir']) / 'input' / 'request.txt'
+        self.assertIn(field, request_copy.read_text())
 
     def test_x4_a_reason_changed_before_the_patrol_check_is_prepared_again(self):
         self.notion = FlakyLedgerNotion(broken_from=2)       # 1回目は台帳外、巡回の確認から読めない
@@ -419,6 +464,33 @@ class ReviewFlowTests(Stage1FlowTests):
         self.assertEqual(rec['plan']['read'], [str(old.with_name('設計2'))])
         self.assertIn('読む対象：' + str(old.with_name('設計2')), self.prompt(rec))
 
+    def test_x4_a_case_folder_moved_during_the_last_snapshot_is_not_launched(self):
+        # 💚20261201-8: the last lookup sees a move after the materials were re-read.
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        old = self.home / 'みに' / '案件' / '設計'
+        new = old.with_name('設計2')
+        snapshots = iter((False, True))
+        snapshot = lane.launch_snapshot
+
+        def move_at_the_last_snapshot(cfg):
+            if next(snapshots):
+                old.rename(new)
+            return snapshot(cfg)
+
+        with patch.object(lane, 'launch_snapshot', side_effect=move_at_the_last_snapshot), \
+                patch.object(mini_supervisor, 'supervise') as launch:
+            self.assertEqual(lane.run_supervisor(self.cfg, rec['run_id'], notion=self.notion), 1)
+        launch.assert_not_called()
+        rec = self.store().read(rec['run_id'])
+        self.assertNotIn('launch_mark', rec)
+        self.assertEqual(rec['x4_changed'], ['りりの判定'])
+        self.tick(r)
+        rec = self.store().read(rec['run_id'])
+        self.assertEqual(rec['plan']['read'], [str(new)])
+        self.assertIn('読む対象：' + str(new), self.prompt(rec))
+
     def test_many_unreadable_pages_keep_the_case_and_the_fix_in_the_report(self):
         # 指摘3 の再現どおり：「使うもの」の30ページが読めない
         from riri.errors import PatrolError
@@ -471,6 +543,18 @@ class ReviewFlowTests(Stage1FlowTests):
         self.assertEqual(rec['state'], 'held')
         self.assertEqual(self.spawned, [])
 
+    def test_a_direction_control_in_the_case_name_is_held_before_writing(self):
+        # 💚20261201-8: a Unicode direction control may not enter the prompt or hold notice.
+        old = self.home / 'みに' / '案件' / '設計'
+        old.rename(old.with_name('設\u202e計'))
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual(rec['state'], 'held')
+        self.assertEqual(self.spawned, [])
+        self.assertFalse((lane.run_base(self.cfg) / rec['run_id']).exists())
+        self.assertNotIn('\u202e', '\n'.join(v['text'] for v in self.patrol.state['outbox'].values()))
+
     # ---- 提案2：「ない」と「読めない」は、読んだときの結果で決める
     def test_a_folder_that_cannot_be_opened_is_unreadable_not_missing(self):
         import os
@@ -489,8 +573,18 @@ class ReviewFlowTests(Stage1FlowTests):
 
 
 class ReviewDetailTests(unittest.TestCase):
-    """指摘3：欠けた資料が多くても、代筆のブロッカーに案件と直し方が残る。提案1：案件の名前を整える。"""
+    """欠けた資料が多くても、代筆のブロッカーに案件と直し方が残る。"""
+
     ONE = {'kind': 'one', 'folder': '/m/案件/競馬', 'reason': ''}
+
+    def test_each_actor_gets_a_fix_when_local_and_use_materials_are_missing(self):
+        # 💚20261201-8: fixing just the link cannot restore the absent local copy.
+        detail = lane.report_only_detail(self.ONE, ['rules_heroins', 'use_0'],
+                                         {'rules_heroins': '読めない', 'use_0': 'リンク先がない'})
+        self.assertIn('URL を直して', detail)
+        self.assertIn('写しの元が読めない', detail)
+        self.assertIn('たかむねに返す', detail)
+        self.assertLessEqual(len(detail), 600)
 
     def report(self, detail):
         record = {'run_id': 'mini-x', 'request_id': '💚20990101-1', 'fields': {'案件ページ': URL},
@@ -551,6 +645,12 @@ class ReviewBulletTests(ReportBulletTests):
         done = self.done(body)
         self.assertTrue(done.startswith('  ・あ'))
         self.assertTrue(done.endswith('…'))
+
+    def test_japanese_numbered_steps_are_kept(self):
+        body = self.body('１．確認：合格\n  ２）照合\n1.3 章を読む')
+        self.assertEqual(self.done(body), '１．確認：合格\n  ２）照合\n・1.3 章を読む')
+        report = parse_reports([block(body, 'rep-number')], expected_reporter='みに')[0]
+        self.assertEqual(report.summary, self.done(body))
 
 if __name__ == '__main__':
     unittest.main()
