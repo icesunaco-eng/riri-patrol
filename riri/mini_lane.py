@@ -2230,15 +2230,21 @@ def hold_if_attempts_spent(patrol, store, record, at):
 
 
 DECISION_CHANGED = 'りりの判定'
-DECISION_KEYS = ('row', 'kind', 'reason', 'detail')
+DECISION_KEYS = ('row', 'kind', 'reason', 'detail', 'read', 'write')
+
+
+def _decision(plan):
+    return {key: [str(p) for p in value] if isinstance(value, (list, tuple)) else value
+            for key, value in ((key, plan.get(key)) for key in DECISION_KEYS)}
 
 
 def decision_changed(fixed_plan, fresh_plan):
-    """X4 for Riri's own decision (💚20261201-1, 指摘2): the table row, the kind, the reason and
-    「りりの判定」 (which materials are missing and why, the case, the fix) right before the launch
-    must be the ones frozen into the prompt.  The material hashes alone missed a reason that
-    changed under the same missing names."""
-    return any(fixed_plan.get(key) != fresh_plan.get(key) for key in DECISION_KEYS)
+    """X4 for Riri's own decision (💚20261201-1, 指摘2): the table row, the kind, the reason,
+    「りりの判定」 (which materials are missing and why, the case, the fix) and the places to read
+    and write right before the launch must be the ones frozen into the prompt.  The material
+    hashes alone missed a reason that changed under the same missing names, and a case folder
+    that moved with the same AGENTS.md and memo (the same kind, found by のあ)."""
+    return _decision(fixed_plan) != _decision(fresh_plan)
 
 
 def count_x4_mismatch(store, run, changed):

@@ -401,6 +401,51 @@ class ReviewFlowTests(Stage1FlowTests):
         report = self.launch_and_report(r)
         self.assertIn('りりの判定：欠けた資料＝台帳（進行中プロジェクト）の行（読めない）', self.blockers(report))
 
+    def test_x4_a_case_folder_moved_before_the_supervisor_check_is_not_launched(self):
+        # 同じ種類（のあが見つけた）：AGENTS.md と案件メモの中身が同じまま案件フォルダが移ると、
+        # 資料のハッシュは同じでも、起動文の「読む対象」が古い場所のままになる
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual(rec['plan']['row'], 3)
+        old = self.home / 'みに' / '案件' / '設計'
+        old.rename(old.with_name('設計2'))
+        self.assertEqual(lane.run_supervisor(self.cfg, rec['run_id'], notion=self.notion), 1)
+        rec = self.store().read(rec['run_id'])
+        self.assertNotIn('launch_mark', rec)
+        self.assertEqual(rec['x4_changed'], ['りりの判定'])
+        self.tick(r)
+        rec = self.store().read(rec['run_id'])
+        self.assertEqual(rec['plan']['read'], [str(old.with_name('設計2'))])
+        self.assertIn('読む対象：' + str(old.with_name('設計2')), self.prompt(rec))
+
+    def test_many_unreadable_pages_keep_the_case_and_the_fix_in_the_report(self):
+        # 指摘3 の再現どおり：「使うもの」の30ページが読めない
+        from riri.errors import PatrolError
+        notion = self.notion
+        known = set(notion.pages)
+        real = notion.read_blocks
+
+        def read_blocks(page_id):
+            if page_id not in known and page_id != self.cfg.requests_page:
+                raise PatrolError('notion down')
+            return real(page_id)
+        notion.read_blocks = read_blocks
+        urls = ' '.join('https://app.notion.com/p/%032x' % (0xabc000 + i) for i in range(30))
+        text = request_text(number=1) + '使うもの：' + urls + '\n'
+        r = self.take(parse_requests([block(text, 'request-1')])[0])
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual(rec['plan']['row'], 1)
+        self.assertEqual(len(rec['missing_always']), 30)
+        detail = rec['plan']['detail']
+        self.assertIn('ほか22件（読めない 22）', detail)
+        report = self.launch_and_report(r)
+        blockers = self.blockers(report)
+        self.assertIn('案件＝「設計」に決まった', blockers)
+        self.assertIn('直し方＝「使うもの」の Notion ページを読めなかった（リンク先がない・読めない）。URL を直して新しい依頼IDで出し直す',
+                      blockers)
+
     # ---- 提案1：起動文にも秘密の値の検査をかける（案件の名前・場所も起動文に入る）
     def test_a_secret_in_the_case_name_is_held_before_the_prompt_is_written(self):
         old = self.home / 'みに' / '案件' / '設計'
