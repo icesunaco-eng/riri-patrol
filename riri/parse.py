@@ -14,6 +14,7 @@ FIELDS = {'依頼ID', '依頼した子', '宛先', '状態', '案件ページ', 
           'やったこと', '証拠', 'できなかったこと・未確認', 'ブロッカー', '次にやること'}
 MULTILINE = {'手順', 'やったこと', '証拠', 'できなかったこと・未確認', 'ブロッカー',
              '次にやること', 'やってはいけないこと', '期待する結果', '使うもの'}
+REPORT_NUMBERED_STEP_RE = re.compile(r'^\s*[0-9０-９]+(?:[.)](?:\s|$)|[．）])')
 
 
 def normalize_key(key):
@@ -50,7 +51,7 @@ def locate_status_line(text):
     return matches[0]
 
 
-def fields_from_text(text):
+def fields_from_text(text, *, report=False):
     fields, active = {}, None
     status_start = None
     if text.lstrip().startswith('【りりへの依頼】'):
@@ -65,6 +66,10 @@ def fields_from_text(text):
     for line in text.splitlines(keepends=True):
         line_start, offset = offset, offset + len(line)
         line = line.splitlines()[0] if line.strip('\r\n') else ''
+        # Bullets and numbered steps can contain colons within a report summary.
+        if report and active == 'やったこと' and (line.lstrip().startswith('・') or REPORT_NUMBERED_STEP_RE.match(line)):
+            fields[active] += '\n' + line
+            continue
         pair = re.match(r'^\s*([^：:]+)[：:](.*)$', line)
         key = normalize_key(pair[1]) if pair else None
         if key == '状態' and status_start is not None and line_start != status_start:
@@ -81,7 +86,7 @@ def fields_from_text(text):
             active = None  # old log lines are not instructions
         elif active in MULTILINE:
             fields[active] += '\n' + line
-    return {k: v.strip() for k, v in fields.items()}
+    return {k: v.lstrip('\n').rstrip() if report and k == 'やったこと' else v.strip() for k, v in fields.items()}
 
 
 def _candidates(blocks, kinds):
@@ -337,7 +342,7 @@ def parse_reports(blocks, expected_reporter=None, *, on_invalid=None):
         if len(raw_ids) == 1 and (not raw_ids[0] or 'YYYYMMDD' in raw_ids[0]):
             continue
         try:
-            fields = fields_from_text(text)
+            fields = fields_from_text(text, report=True)
             request_id, reporter = validate_report(fields, expected_reporter)
         except RequestIncomplete as exc:
             if on_invalid is None:
