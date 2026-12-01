@@ -12,6 +12,7 @@ Design: みに wake design v1.0 (Notion), 4-1-3 / 4-2 / 4-3.
 import os
 import re
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from .mini_run import end_evidence_counts, read_plain
 
@@ -19,7 +20,10 @@ from .mini_run import end_evidence_counts, read_plain
 # so a FIFO, a link or a huge file there must not stop or flood the reader.
 CASE_AGENTS_LIMIT = 1024 * 1024
 
-_PAGE_ID_RE = re.compile(r'([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')
+# A page ID is a whole hex run: 32 hex digits, or the 8-4-4-4-12 form.  A longer run is no page ID
+# (💚20261201-1, 指摘1: a 33rd digit used to be dropped silently and the rest taken as an ID).
+_PAGE_ID_RE = re.compile(r'(?<![0-9a-fA-F])([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+                         r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![0-9a-fA-F])')
 
 
 def page_id_of(url):
@@ -38,31 +42,62 @@ PAGE_FIELD_NO_ID = '案件ページのIDが読めない'
 PAGE_FIELD_MANY = '案件ページの欄に違うページIDが2つ以上ある'
 PAGE_FIELD_EXTRA_URL = '案件ページの欄に、ページIDのないURLがある'
 
+# A URL in the field ends at white space (half or full width) or at a bracket or a separator.
+_FIELD_URL_RE = re.compile(r'https?://[^\s（）()〈〉「」『』、，,／；;｜]+', re.IGNORECASE)
+
+
+def _norm(found):
+    return {m.replace('-', '').lower() for m in found}
+
+
+def page_field_id(field):
+    """``(page_id, None)`` when the 案件ページ field names exactly one page, else ``(None, problem)``.
+
+    Stage 1 fix B (2026-11-29, あいす's review 💚20261129-3): the same page written twice (another
+    host, with hyphens) is one page; two distinct IDs, or a URL with no page ID beside the page,
+    name no page (the other pages belong in 「使うもの」).
+
+    💚20261201-1 (みに's review, 指摘1): the field is read URL by URL, the same way whatever the
+    order.  A URL's page is the ID at the end of its path; the fragment (a block of that page) is
+    not a page; ``?p=`` is the page opened over the path's page, so a different one there is a
+    second page.  IDs written outside a URL count too.  ``gather`` and ``find_case`` both use
+    this, so the case page and the case are decided from the same page."""
+    if not isinstance(field, str):
+        return None, PAGE_FIELD_NO_ID
+    ids, bare_url = set(), False
+    for m in _FIELD_URL_RE.finditer(field):
+        try:
+            url = urlsplit(m.group(0))
+        except ValueError:
+            bare_url = True
+            continue
+        path_id = page_id_of(url.path)
+        if path_id is None:
+            bare_url = True
+            continue
+        ids.add(path_id)
+        for value in parse_qs(url.query).get('p', []):
+            ids |= _norm(_PAGE_ID_RE.findall(value))
+    ids |= _norm(_PAGE_ID_RE.findall(_FIELD_URL_RE.sub(' ', field)))
+    if len(ids) > 1:
+        return None, PAGE_FIELD_MANY
+    if bare_url and ids:
+        return None, PAGE_FIELD_EXTRA_URL
+    if not ids:
+        return None, PAGE_FIELD_NO_ID
+    return ids.pop(), None
+
 
 def page_field_problem(field):
-    """Why the 案件ページ field names no single page, or None (stage 1 fix, 2026-11-29).
-
-    4-2 reads the ID at the end of *the* URL.  A field with two URLs (💙20261129-3) used to give
-    the last ID silently, so the case page and the case were decided from a page the requester
-    did not mean.  あいす's review (💚20261129-3, B): the IDs are normalized, so the same page
-    written twice (another host, with hyphens) is one page; two distinct IDs, or a URL with no
-    page ID beside the page, name no page (the other pages belong in 「使うもの」)."""
-    if not isinstance(field, str) or not page_id_of(field):
-        return PAGE_FIELD_NO_ID
-    if len({m.replace('-', '').lower() for m in _PAGE_ID_RE.findall(field)}) > 1:
-        return PAGE_FIELD_MANY
-    for url in re.findall(r'https?://[^\s（）()〈〉「」、，,／]+', field, re.IGNORECASE):
-        if not _PAGE_ID_RE.search(url):
-            return PAGE_FIELD_EXTRA_URL
-    return None
+    """Why the 案件ページ field names no single page, or None (see ``page_field_id``)."""
+    return page_field_id(field)[1]
 
 
 def find_case(mini_dir, page_url):
     """Returns ``{'kind': 'one'|'none'|'many'|'unreadable', 'folder': Path|None, 'reason': str}``."""
-    problem = page_field_problem(page_url)
+    target, problem = page_field_id(page_url)
     if problem:
         return {'kind': 'none', 'folder': None, 'reason': problem}
-    target = page_id_of(page_url)
     hits, unreadable = [], []
     for group in ('案件', '独立監視'):
         base = Path(mini_dir) / group

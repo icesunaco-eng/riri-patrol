@@ -15,7 +15,8 @@ import tempfile
 import unittest
 
 from riri import mini_lane as lane
-from riri.mini_plan import PAGE_FIELD_EXTRA_URL, PAGE_FIELD_MANY, PAGE_FIELD_NO_ID, find_case, page_field_problem
+from riri.mini_plan import (PAGE_FIELD_EXTRA_URL, PAGE_FIELD_MANY, PAGE_FIELD_NO_ID, find_case, page_field_id,
+                           page_field_problem)
 from riri.parse import parse_reports, parse_requests
 from tests.test_mini_lane import PID, Base, FakeMailbox, FakeNotion, request_text
 from tests.test_patrol_flow import block
@@ -51,8 +52,7 @@ class PageFieldTests(unittest.TestCase):
         self.assertEqual(page_field_problem('https://example.com/a ' + URL), PAGE_FIELD_EXTRA_URL)
 
     def test_no_id(self):
-        for value in ('', 'なし', 'https://app.notion.com/p/405f1dff94dc81b9a4fe-f29ee16ae4c9', None,
-                      URL + ' https://example.com'):
+        for value in ('', 'なし', 'https://app.notion.com/p/405f1dff94dc81b9a4fe-f29ee16ae4c9', None):
             self.assertEqual(page_field_problem(value), PAGE_FIELD_NO_ID)
 
 
@@ -267,6 +267,245 @@ class ReportBulletTests(unittest.TestCase):
         self.assertIn('2) 二つ目', report.summary)
         self.assertIn('    ・さらに入れ子', report.text)
 
+
+# ---------------------------------------------------------------- みにの独立検証（💚20261201-1）の指摘
+
+class ReviewPageFieldTests(unittest.TestCase):
+    """指摘1：案件ページの欄は URL ごとに分けて、パスの末尾のページIDで決める。並び順で理由が変わらない。"""
+
+    def test_a_block_anchor_of_the_page_is_the_same_page(self):
+        for value in (URL + '#' + OTHER, URL + '?pvs=4#' + OTHER, SAME_PAGE_OTHER_HOST + '#' + OTHER,
+                      URL + '#' + OTHER + ' （SS WORKS の案件ページ）', URL + '#' + OTHER + '　／ ' + URL):
+            self.assertEqual(page_field_id(value), (PID, None), value)
+            self.assertIsNone(page_field_problem(value), value)
+
+    def test_a_peeked_page_in_the_query_is_another_page(self):
+        # ?p= は「開いたページ」。パスのページと違えば2つのページとして止める（黙ってどちらかを選ばない）
+        self.assertEqual(page_field_id('https://www.notion.so/Title-' + PID + '?p=' + OTHER + '&pm=s'),
+                         (None, PAGE_FIELD_MANY))
+        self.assertEqual(page_field_id('https://www.notion.so/Title-' + PID + '?p=' + HYPHENS.upper()), (PID, None))
+
+    def test_an_extra_url_is_named_in_any_order(self):
+        extra = 'https://example.com/a'
+        for value in (URL + ' ' + extra, extra + ' ' + URL, URL + '　' + extra, extra + '　' + URL,
+                      URL + '、' + extra, extra + '，' + URL, URL + '（' + extra + '）', extra + '／' + URL,
+                      URL + ' https://example.com'):
+            self.assertEqual(page_field_id(value), (None, PAGE_FIELD_EXTRA_URL), value)
+
+    def test_a_longer_hex_run_is_no_page_id(self):
+        for value in ('https://app.notion.com/p/' + PID + 'a', 'https://app.notion.com/p/a' + PID, PID + '0', 'f' + PID):
+            self.assertEqual(page_field_id(value), (None, PAGE_FIELD_NO_ID), value)
+
+    def test_an_id_written_outside_the_url_still_stops(self):
+        self.assertEqual(page_field_id(URL + '（元は ' + OTHER + '）'), (None, PAGE_FIELD_MANY))
+        self.assertEqual(page_field_id(URL + ' ' + HYPHENS), (PID, None))
+        self.assertEqual(page_field_id(PID), (PID, None))
+
+    def test_find_case_uses_the_same_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / '案件' / 'A'
+            d.mkdir(parents=True)
+            (d / 'AGENTS.md').write_text(f'- NotionページID: `{PID}`\n', encoding='utf-8')
+            got = find_case(Path(tmp), URL + '#' + OTHER)
+            self.assertEqual((got['kind'], got['folder']), ('one', d))
+            got = find_case(Path(tmp), 'https://example.com/a ' + URL)
+            self.assertEqual((got['kind'], got['reason']), ('none', PAGE_FIELD_EXTRA_URL))
+
+
+class FlakyLedgerNotion(PagedNotion):
+    """台帳の照会（read_page）が、決まった回から読めなくなる偽の Notion。最初は台帳外を返す。"""
+
+    def __init__(self, broken_from):
+        super().__init__()
+        self.parent = NOT_LEDGER
+        self.ledger_calls = 0
+        self.broken_from = broken_from
+
+    def read_page(self, page_id):
+        from riri.errors import PatrolError
+        self.ledger_calls += 1
+        if self.ledger_calls >= self.broken_from:
+            raise PatrolError('notion down')
+        return super().read_page(page_id)
+
+
+class ReviewFlowTests(Stage1FlowTests):
+    """指摘1（流れ）・指摘2（X4 で欠けた理由だけが変わる）・提案1・提案2。"""
+
+    def launch_and_report(self, r):
+        box = FakeMailbox()
+        run = self.run_supervisor()
+        self.tick(r, box=box)
+        self.tick(r, box=box)
+        self.assertEqual(self.store().read(run)['report_state'], 'received')
+        return parse_reports(box.blocks, expected_reporter='みに')[0]
+
+    def blockers(self, report):
+        return [line for line in report.text.splitlines() if line.startswith('ブロッカー：')][0]
+
+    def test_a_block_anchor_in_the_field_runs_normally(self):
+        r = self.take(page_request(1, URL + '#' + OTHER))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual((rec['plan']['row'], rec['missing_always']), (3, []))
+        self.assertEqual(set(self.notion.page_reads), {PID})
+
+    def test_x4_a_reason_changed_before_the_patrol_check_is_prepared_again(self):
+        self.notion = FlakyLedgerNotion(broken_from=2)       # 1回目は台帳外、巡回の確認から読めない
+        self.patrol.notion = self.notion
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual(self.spawned, [])                    # 古い判定文のまま起こさない
+        self.assertNotIn('launch_mark', rec)
+        self.assertEqual(rec['x4_mismatch'], 1)
+        self.tick(r)                                          # 次の巡回で作り直す
+        rec = self.first()
+        self.assertEqual(rec['state'], 'spawning')
+        self.assertIn('台帳（進行中プロジェクト）の行（読めない）', rec['plan']['detail'])
+        self.assertNotIn('台帳外', self.prompt(rec))
+        report = self.launch_and_report(r)
+        self.assertIn('（読めない）', self.blockers(report))
+        self.assertNotIn('台帳外', self.blockers(report))
+
+    def test_x4_a_reason_changed_before_the_supervisor_check_is_not_launched(self):
+        self.notion = FlakyLedgerNotion(broken_from=3)       # 巡回の2回は台帳外、見張り役の確認から読めない
+        self.patrol.notion = self.notion
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual(rec['state'], 'spawning')
+        self.assertIn('（台帳外）', rec['plan']['detail'])
+        run = rec['run_id']
+        self.assertEqual(lane.run_supervisor(self.cfg, run, notion=self.notion), 1)
+        rec = self.store().read(run)
+        self.assertNotIn('launch_mark', rec)
+        self.assertEqual(rec['not_started']['reason'], 'request recheck: materials')
+        self.assertEqual(rec['x4_mismatch'], 1)
+        self.tick(r)                                          # 作り直す。判定文は「読めない」でそろう
+        rec = self.store().read(run)
+        self.assertEqual(rec['state'], 'spawning')
+        self.assertIn('台帳（進行中プロジェクト）の行（読めない）', rec['plan']['detail'])
+        self.assertNotIn('台帳外', self.prompt(rec))
+        report = self.launch_and_report(r)
+        self.assertIn('（読めない）', self.blockers(report))
+        self.assertNotIn('台帳外', self.blockers(report))
+
+    def test_the_same_reason_twice_still_launches(self):
+        self.notion = FlakyLedgerNotion(broken_from=1)       # ずっと読めない：変わっていないので起こす
+        self.patrol.notion = self.notion
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual((rec['state'], rec.get('x4_mismatch', 0)), ('spawning', 0))
+        report = self.launch_and_report(r)
+        self.assertIn('りりの判定：欠けた資料＝台帳（進行中プロジェクト）の行（読めない）', self.blockers(report))
+
+    # ---- 提案1：起動文にも秘密の値の検査をかける（案件の名前・場所も起動文に入る）
+    def test_a_secret_in_the_case_name_is_held_before_the_prompt_is_written(self):
+        old = self.home / 'みに' / '案件' / '設計'
+        new = old.with_name('x-' + self.cfg.notion_token)
+        old.rename(new)
+        self.notion.parent = NOT_LEDGER                       # 判定文にも案件の名前が入る形
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual(rec['state'], 'held')
+        self.assertEqual(self.spawned, [])
+        prompt = Path(rec['run_dir'] if rec.get('run_dir') else lane.run_base(self.cfg) / rec['run_id']) / 'prompt.txt'
+        self.assertFalse(prompt.exists() and self.cfg.notion_token in prompt.read_text())
+        text = '\n'.join(v['text'] for v in self.patrol.state['outbox'].values())
+        self.assertNotIn(self.cfg.notion_token, text)
+
+    def test_a_control_character_in_the_case_name_is_held(self):
+        old = self.home / 'みに' / '案件' / '設計'
+        old.rename(old.with_name('設計\n読む対象：x'))
+        r = self.take(page_request(1, URL))
+        self.tick(r)
+        rec = self.first()
+        self.assertEqual(rec['state'], 'held')
+        self.assertEqual(self.spawned, [])
+
+    # ---- 提案2：「ない」と「読めない」は、読んだときの結果で決める
+    def test_a_folder_that_cannot_be_opened_is_unreadable_not_missing(self):
+        import os
+        if os.geteuid() == 0:
+            self.skipTest('root はフォルダの権限を無視する')
+        folder = self.home / '.codex'
+        os.chmod(folder, 0)
+        try:
+            r = self.take(page_request(1, URL))
+            self.tick(r)
+            rec = self.first()
+        finally:
+            os.chmod(folder, 0o700)
+        self.assertIn('みにのルール（読めない）', rec['plan']['detail'])
+        self.assertIn('ヒロインズの決まり（読めない）', rec['plan']['detail'])
+
+
+class ReviewDetailTests(unittest.TestCase):
+    """指摘3：欠けた資料が多くても、代筆のブロッカーに案件と直し方が残る。提案1：案件の名前を整える。"""
+    ONE = {'kind': 'one', 'folder': '/m/案件/競馬', 'reason': ''}
+
+    def report(self, detail):
+        record = {'run_id': 'mini-x', 'request_id': '💚20990101-1', 'fields': {'案件ページ': URL},
+                  'materials': {}, 'exit': {}, 'plan': {'row': 1, 'kind': '報告だけ', 'detail': detail}}
+        result = {'label': 'できなかった', 'reason': '', 'answer': {'summary': 'x', 'artifacts': [], 'next': 'x'},
+                  'thread_id': 'th-1'}
+        body = lane.report_body(record, result, [])
+        return [line for line in body.splitlines() if line.startswith('ブロッカー：')][0]
+
+    def test_many_missing_pages_keep_the_case_and_the_fix(self):
+        names = ['use_%d' % i for i in range(30)]
+        why = {n: ('リンク先がない' if i % 10 == 0 else '読めない') for i, n in enumerate(names)}
+        detail = lane.report_only_detail(self.ONE, names, why)
+        self.assertLessEqual(len(detail), 600)
+        self.assertIn('「使うもの」の1つ目のページ（リンク先がない）', detail)
+        self.assertIn('ほか22件（読めない 20・リンク先がない 2）', detail)
+        self.assertIn('案件＝「競馬」に決まった', detail)
+        self.assertTrue(detail.endswith('URL を直して新しい依頼IDで出し直す'), detail)
+        blockers = self.report(detail)
+        self.assertIn('りりの判定：' + detail, blockers)
+        self.assertNotIn('…', blockers)
+
+    def test_the_longest_detail_fits(self):
+        names = ['ledger_row', 'case_page', 'rules_agents', 'rules_heroins', 'mini_agents', 'case_agents', 'case_memo'] \
+            + ['use_%d' % i for i in range(120)]
+        why = {n: 'リンク先がない' for n in names}
+        for case in ({'kind': 'one', 'folder': '/m/案件/' + '長' * 300, 'reason': ''},
+                     {'kind': 'none', 'folder': None, 'reason': PAGE_FIELD_EXTRA_URL},
+                     {'kind': 'many', 'folder': None, 'reason': '一致する案件が2つ以上ある'}):
+            detail = lane.report_only_detail(case, names, why)
+            self.assertLessEqual(len(detail), 600, detail)
+            self.assertIn('直し方＝', detail)
+            self.assertIn('りりの判定：' + detail, self.report(detail))
+
+    def test_the_case_name_is_one_short_line(self):
+        detail = lane.report_only_detail({'kind': 'one', 'folder': '/m/案件/a\nb\x07c d', 'reason': ''},
+                                         ['ledger_row'], {'ledger_row': '台帳外'})
+        self.assertIn('案件＝「a b c d」に決まった', detail)
+        long = lane.report_only_detail({'kind': 'one', 'folder': '/m/案件/' + 'あ' * 100, 'reason': ''},
+                                       ['ledger_row'], {'ledger_row': '台帳外'})
+        self.assertIn('案件＝「' + 'あ' * 40 + '…」に決まった', long)
+
+
+class ReviewBulletTests(ReportBulletTests):
+    """指摘4：先頭の行の字下げを残し、重なった先頭の印は1つにする。"""
+
+    def test_first_line_indent_and_doubled_marks(self):
+        body = self.body('\n  - 先頭の入れ子\n・ - 二重の印\n- ・ 逆の二重\n* - • 三重\n1. 手順\n'
+                         '- 1. 印のあとの番号\n- 本文中の - はそのまま\n- -1 度は数字\n  \n')
+        self.assertEqual(self.done(body), '  ・先頭の入れ子\n・二重の印\n・逆の二重\n・三重\n1. 手順\n'
+                                          '・1. 印のあとの番号\n・本文中の - はそのまま\n・-1 度は数字')
+        report = parse_reports([block(body, 'rep-3')], expected_reporter='みに')[0]
+        self.assertEqual(report.result, '完了')
+        self.assertIn('  ・先頭の入れ子', report.text)
+
+    def test_a_long_summary_is_cut_once(self):
+        body = self.body('  - ' + 'あ' * 2000)
+        done = self.done(body)
+        self.assertTrue(done.startswith('  ・あ'))
+        self.assertTrue(done.endswith('…'))
 
 if __name__ == '__main__':
     unittest.main()

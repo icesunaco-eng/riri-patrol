@@ -1327,11 +1327,13 @@ class LocalFileTests(ChildFileTests.__mro__[1]):
         d = Path(self.tmp.name) / 'mat'
         d.mkdir()
         os.mkfifo(d / 'fifo.md')
-        self.assertIsNone(self.within(lambda: lane._read_file(d / 'fifo.md')))
+        # 💚20261201-1（提案2）：_read_file は（本文, None）か（None, ない／読めない）を返す
+        self.assertEqual(self.within(lambda: lane._read_file(d / 'fifo.md')), (None, '読めない'))
         (d / 'big.md').write_bytes(b'x' * (lane.LOCAL_MATERIAL_LIMIT + 1))
-        self.assertIsNone(lane._read_file(d / 'big.md'))
+        self.assertEqual(lane._read_file(d / 'big.md'), (None, '読めない'))
         (d / 'ok.md').write_text('メモ', encoding='utf-8')
-        self.assertEqual(lane._read_file(d / 'ok.md'), 'メモ')
+        self.assertEqual(lane._read_file(d / 'ok.md'), ('メモ', None))
+        self.assertEqual(lane._read_file(d / 'none.md'), (None, 'ない'))
 
 
 
