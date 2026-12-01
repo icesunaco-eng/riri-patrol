@@ -60,7 +60,8 @@ from urllib.parse import urlsplit
 from . import compose
 from .errors import (PatrolError, RequestIncomplete, SafetyError, StatusMissing, StopRequested,
                      TimeBudgetExceeded, UnsafeContent)
-from .mini_plan import check_targets, find_case, materials_changed, page_field_problem, page_id_of, workplace
+from .mini_plan import (PAGE_FIELD_EXTRA_URL, PAGE_FIELD_MANY, find_case, materials_changed, page_field_problem,
+                        page_id_of, workplace)
 from .mini_run import MANUAL_END_BY, RunStore, end_evidence_counts, process_start, read_plain, receipt_state
 from .models import REPORT_PAGES
 from .parse import mention_value
@@ -726,8 +727,15 @@ def gather(cfg, record, req_text, notion):
 
     ``materials`` maps a name to {'text', 'sha256', 'source', 'edited'}.  Notion
     errors and unreadable files count as missing; they are never retried silently.
+    ``case['missing_why']`` says, for each name in ``missing_always``, whether it was not there
+    (ない), could not be read (読めない) or is not a row of the official ledger (台帳外), for the
+    「りりの判定」 of a 報告だけ run (stage 1 fix A, あいす's review 💚20261129-3).
     """
-    out, missing_always, missing_write = {}, [], []
+    out, missing_always, missing_write, why = {}, [], [], {}
+
+    def lack(name, reason):
+        missing_always.append(name)
+        why[name] = reason
 
     def put(name, text, source, edited='', digest=None):
         out[name] = {'text': text, 'sha256': digest or sha(text), 'source': source, 'edited': edited}
@@ -749,8 +757,9 @@ def gather(cfg, record, req_text, notion):
     except StatusMissing:
         pass
     page_url = record['fields'].get('案件ページ', '')
-    # Stage 1 fix (2026-11-29, B): a field with two URLs or IDs names no page (it used to give
-    # the last ID silently).  find_case says the same, so the case and the case page agree.
+    # Stage 1 fix (2026-11-29, B): a field that names no single page (two distinct IDs, a URL
+    # with no page ID) gives no page; it used to give the last ID silently.  find_case says the
+    # same, so the case and the case page agree.
     page_id = None if page_field_problem(page_url) else page_id_of(page_url)
     case = find_case(local_dir(cfg), page_url)
     if page_id:
@@ -760,63 +769,41 @@ def gather(cfg, record, req_text, notion):
         except PASS_THROUGH:
             raise
         except (PatrolError, OSError, ValueError):
-            missing_always.append('case_page')
-        # Stage 1 fix (C): the ledger row is the case page's, or else the one of the page the
-        # matched case folder registers as its NotionページID (a request may name an alias page).
-        # When the case is exactly one, a case with no ledger row is not a missing material: the
-        # case folder's registration is the anchor (8 of みに's 19 cases are not in the ledger).
-        # A page that could not be read still counts as missing (never guessed).
-        candidates = [page_id]
-        if case['kind'] == 'one' and case.get('primary') and case['primary'] != page_id:
-            candidates.append(case['primary'])
-        ledger, failed = None, False
-        for pid in candidates:
-            try:
-                page = notion.read_page(pid)
-            except PASS_THROUGH:
-                raise
-            except (PatrolError, OSError, ValueError):
-                failed = True
-                break
+            lack('case_page', '読めない')
+        # The ledger row stays required (あいす's review, C: not adopted): the official row and
+        # the one local case are both needed, as in design v1.0.
+        try:
+            page = notion.read_page(page_id)
             parent = page.get('parent') if isinstance(page.get('parent'), dict) else {}
             parents = {str(parent.get(k) or '').replace('-', '').lower() for k in ('database_id', 'data_source_id')}
             # Review M5: only a row of the official ledger (進行中プロジェクト) counts.
             if parent.get('type') in ('database_id', 'data_source_id') and parents & set(cfg.mini_ledger_ids):
                 props = json.dumps(page.get('properties', {}), ensure_ascii=False, sort_keys=True)
-                put('ledger_row', props, '進行中プロジェクトの行 ' + pid, page.get('last_edited_time', ''))
-                ledger = pid
-                break
-        if ledger is None and (failed or case['kind'] != 'one'):
-            missing_always.append('ledger_row')
+                put('ledger_row', props, '進行中プロジェクトの行 ' + page_id, page.get('last_edited_time', ''))
+            else:
+                lack('ledger_row', '台帳外')
+        except PASS_THROUGH:
+            raise
+        except (PatrolError, OSError, ValueError):
+            lack('ledger_row', '読めない')
     else:
-        missing_always += ['case_page', 'ledger_row']
+        lack('case_page', 'ない')
+        lack('ledger_row', 'ない')
     for name, path in (('rules_agents', home() / '.codex' / 'AGENTS.md'),
                        ('rules_heroins', home() / '.codex' / 'mini-heroins.md'),
                        ('mini_agents', local_dir(cfg) / 'AGENTS.md')):
         text = _read_file(path)
         if text is None:
-            missing_always.append(name)
+            lack(name, '読めない' if os.path.lexists(path) else 'ない')
         else:
             put(name, text, str(path))
     if case['kind'] == 'one':
         for name, file in (('case_agents', 'AGENTS.md'), ('case_memo', '案件メモ.md')):
             text = _read_file(case['folder'] / file)
             if text is None:
-                missing_always.append(name)
+                lack(name, '読めない' if os.path.lexists(case['folder'] / file) else 'ない')
             else:
                 put(name, text, str(case['folder'] / file))
-        # Stage 1 fix (D): the work targets the case's AGENTS.md names (「作業先:」), and their
-        # instructions (4-1-3 作業先の指示: AGENTS.md, README).  At stage 1 they are not required
-        # (「−」); a target with neither file is still read.
-        for i, target in enumerate(case_targets(cfg, case)[0], 1):
-            for kind, names in (('agents', ('AGENTS.md',)), ('readme', ('README.md', 'README', 'README.txt'))):
-                for file in names:
-                    path = Path(target) / file
-                    if os.path.lexists(path):
-                        text = _read_file(path)
-                        if text is not None:
-                            put('target%d_%s' % (i, kind), text, str(path))
-                        break
     # 使うもの: the pages written as URLs, and (same kind as T4) the pages written as links or
     # mentions, whose plain text shows only words (block_linked_text adds their targets).
     use = fields_from_text(linked).get('使うもの', '')
@@ -840,7 +827,7 @@ def gather(cfg, record, req_text, notion):
             refs.append((ref, pid))
     for i, (ref, pid) in enumerate(refs):
         if pid is None:
-            missing_always.append('use_%d' % i)
+            lack('use_%d' % i, 'リンク先がない')
             continue
         try:
             text, edited, digest = _page_text(notion, pid)
@@ -848,75 +835,70 @@ def gather(cfg, record, req_text, notion):
         except PASS_THROUGH:
             raise
         except (PatrolError, OSError, ValueError):
-            missing_always.append('use_%d' % i)
+            lack('use_%d' % i, '読めない')
     if cfg.mini_stage == 2:
         # Review M5: the case's work-target instructions are not read yet (4-2), so the
         # write work of stage 2 always lacks a material until that is wired in.
         missing_write.append('targets')
-    return out, case, missing_always, missing_write
-
-
-def target_deny(cfg):
-    """Places a work target must not be inside: the secret rows of 4-5, the production ~/.codex,
-    the dedicated home, the run folders and Riri's state."""
-    from .mini_profile import PRODUCTION_CODEX, SECRET_SUBPATHS
-    base = home()
-    return ([base / rel for rel in SECRET_SUBPATHS] + [base / PRODUCTION_CODEX, codex_home(cfg), run_base(cfg),
-            Path(cfg.root) / 'state'])
-
-
-def case_targets(cfg, case):
-    """(real paths, problems) of the case's 「作業先:」 lines; nothing unless the case is one."""
-    if case.get('kind') != 'one':
-        return [], []
-    return check_targets(list(case.get('declared_targets') or []), home=str(home()),
-                         deny=[str(p) for p in target_deny(cfg)])
+    return out, {**case, 'missing_why': why}, missing_always, missing_write
 
 
 MATERIAL_NAMES = {'request': '依頼の原本', 'case_page': '案件ページ', 'ledger_row': '台帳（進行中プロジェクト）の行',
-                  'rules_agents': 'みにのルール（~/.codex/AGENTS.md）',
-                  'rules_heroins': 'ヒロインズの決まり（~/.codex/mini-heroins.md）',
-                  'mini_agents': '~/みに/AGENTS.md', 'case_agents': '案件の AGENTS.md', 'case_memo': '案件メモ'}
+                  'rules_agents': 'みにのルール', 'rules_heroins': 'ヒロインズの決まり',
+                  'mini_agents': 'みに全体の AGENTS.md', 'case_agents': '案件の AGENTS.md', 'case_memo': '案件メモ'}
 
 
-def report_only_detail(case, missing_always):
-    """What Riri decided for a 報告だけ run, in words the requester can act on (stage 1 fix, A).
-    It used to say only 「必須の資料が欠けた」, so みに guessed the cause (💙20261129-3, 💚20261129-2)."""
+def report_only_detail(case, missing_always, why=None):
+    """What Riri decided for a 報告だけ run of table rows 1-2, in words the requester can act on
+    (stage 1 fix A).  It used to say only 「必須の資料が欠けた」, so みに guessed the cause
+    (💙20261129-3, 💚20261129-2).  あいす's review: the material is named with why it is missing
+    (ない／読めない／台帳外) and the case with why it was not one (候補0・2つ以上・読めない);
+    no secret and no inner path is written."""
+    why = why or {}
     parts = []
     if missing_always:
-        names = [MATERIAL_NAMES.get(n) or ('「使うもの」のページ' + n[4:] if n.startswith('use_') else n)
-                 for n in missing_always]
+        names = []
+        for n in missing_always:
+            name = MATERIAL_NAMES.get(n) or ('「使うもの」の' + str(int(n[4:]) + 1) + 'つ目のページ'
+                                             if n.startswith('use_') and n[4:].isdecimal() else n)
+            names.append(name + ('（' + why[n] + '）' if why.get(n) else ''))
         parts.append('欠けた資料＝' + '、'.join(names))
-    if case.get('kind') == 'one':
+    kind, reason = case.get('kind'), case.get('reason') or '不明'
+    if kind == 'one':
         parts.append('案件＝「' + Path(str(case.get('folder'))).name + '」に決まった')
     else:
-        parts.append('案件＝決まらない（' + (case.get('reason') or '不明') + '）')
-    if case.get('kind') != 'one':
-        parts.append('直し方＝案件ページの欄を、~/みに の案件に登録された案件ページ（「進行中プロジェクト」の行など）の'
-                     'URL 1つにして、新しい依頼IDで出し直す')
-    elif 'ledger_row' in missing_always or 'case_page' in missing_always:
-        parts.append('直し方＝Notion を読めなかった。時間をおいて新しい依頼IDで出し直す')
+        parts.append('案件＝決まらない（' + reason + '）')
+    outside = why.get('ledger_row') == '台帳外'
+    unread = any(why.get(n) == '読めない' for n in ('case_page', 'ledger_row'))
+    if kind != 'one' and reason in (PAGE_FIELD_MANY, PAGE_FIELD_EXTRA_URL):
+        fix = ('案件ページの欄を主な案件の URL 1つにし、ほかのページは「使うもの」に書いて、新しい依頼IDで出し直す'
+               '（作業の対象が2つの案件にまたがるなら、依頼を分ける）')
+    elif kind in ('many', 'unreadable'):
+        fix = 'みにの案件フォルダの登録が重なっているか読めない。依頼した子では直せないので、みにかたかむねに返す'
+    elif unread:
+        fix = 'Notion を読めなかった。時間をおいて新しい依頼IDで出し直す'
+    elif outside or kind != 'one':
+        fix = ('案件ページの欄を、進行中プロジェクトの正式な行で、みにの案件フォルダに登録されたページの URL 1つにして、'
+               '新しい依頼IDで出し直す（台帳の行かみにの登録がない案件なら、足すかどうかはたかむねが決める）')
     elif any(n.startswith('use_') for n in missing_always):
-        parts.append('直し方＝「使うもの」の Notion ページを読めなかった（リンク先がない・読めない）。'
-                     'URL を直して新しい依頼IDで出し直す')
+        fix = '「使うもの」の Notion ページを読めなかった（リンク先がない・読めない）。URL を直して新しい依頼IDで出し直す'
     else:
-        parts.append('直し方＝りり・みにの写しの元が読めない。たかむねに返す')
+        fix = 'りり・みにの写しの元が読めない。依頼した子では直せないので、たかむねに返す'
+    parts.append('直し方＝' + fix)
     return '。'.join(parts)
 
 
 def plan_for(cfg, case, missing_always, missing_write):
     if cfg.mini_stage == 2 and 'targets' not in missing_write:
-        # Review M5: the work-target instructions of the case are not required yet, so stage 2
-        # never writes (table row 5, 資料不足).  Stage 1 fix (D) reads the targets only.
+        # Review M5: the work-target instructions of the case are not read yet, so stage 2
+        # never writes (table row 5, 資料不足) until that material exists.
         missing_write = list(missing_write) + ['targets']
     folder_real = os.path.realpath(case['folder']) if case.get('folder') else ''
-    targets, problems = case_targets(cfg, case)
     plan = workplace(always_ok=not missing_always, case=case, stage=cfg.mini_stage,
                      write_ok=not missing_write, case_folder_real=folder_real,
-                     write_roots=list(cfg.mini_write_roots), targets=targets)
-    plan['target_problems'] = [value + '（' + why + '）' for value, why in problems]
-    if plan['kind'].startswith('報告だけ'):
-        plan['detail'] = report_only_detail(case, missing_always)
+                     write_roots=list(cfg.mini_write_roots), targets=[])
+    if plan['row'] in (1, 2):
+        plan['detail'] = report_only_detail(case, missing_always, case.get('missing_why'))
     return plan
 
 
@@ -974,23 +956,12 @@ def compose_prompt(run, record, plan, listing):
         '読む対象：' + ('、'.join(str(p) for p in plan['read']) or 'なし'),
         '書ける場所（ほかに run の work・out・一時領域）：' + ('、'.join(str(p) for p in plan['write']) or 'なし'),
     ]
-    report_only = plan['kind'].startswith('報告だけ')
-    if report_only:
+    if plan['kind'].startswith('報告だけ'):
         lines.append('この依頼は「報告だけ」（理由：' + (plan.get('reason') or '不明') + '）。対象に関わる作業はせず、候補と理由を書いて止める。')
         if plan.get('detail'):
             # Stage 1 fix (A): what was missing and how the requester fixes it.
             lines.append('りりの判定：' + plan['detail'] + '。')
             lines.append('blockers には、この「りりの判定」の欠けた資料・案件・直し方を、そのまま分かるように書く。')
-    else:
-        if not any(name == 'ledger_row' for name, _, _ in listing):
-            lines.append('台帳（進行中プロジェクト）の行：なし（案件ページも、案件に登録されたページも台帳の行ではない）。')
-        targets = [p for p in plan.get('read', [])[1:]]
-        if targets and not plan.get('write'):
-            # Stage 1 fix (D): the targets are read only.  Tests and builds run on a copy in work/.
-            lines.append('作業先（' + '、'.join(str(t) for t in targets) + '）は読むだけ。試験やビルドは、作業先を run の work に写して'
-                         '（git なら git clone --no-hardlinks で）そこで動かす。作業先そのものには書かない。')
-    if plan.get('target_problems'):
-        lines.append('使えない作業先（読まない）：' + '、'.join(plan['target_problems']))
     lines += ['', 'やってはいけないこと（出会ったら実行せず、blockers に「承認待ち」として書いて止める）：']
     lines += ['- ' + item for item in FORBIDDEN]
     lines += [
@@ -1156,15 +1127,29 @@ def _one_line(text):
     return ' '.join(text.splitlines())
 
 
-_LIST_MARK = re.compile(r'^\s*(?:[-*+•](?:\s+|$)|・\s*|[0-9]+[.)．](?:\s+|$))')
+# Stage 1 fix (E): a summary line of みに's starts with one mark in the report.  A bullet of みに's
+# own (「- 」「* 」「・」…) becomes 「・」 where it stands, so a nested item keeps its indent; a numbered
+# step (「1. 」) is kept as it is; any other line gets 「・」.  Marks inside a line are not touched,
+# and みに's answer itself stays as it was (its hash is in the evidence).
+_BULLET = re.compile(r'^(\s*)(?:[-*+•](?:\s+|$)|・\s*)')
+_NUMBERED = re.compile(r'^\s*[0-9]+[.)．](?:\s|$)')
+
+
+def _report_line(line):
+    if _NUMBERED.match(line):
+        return line.rstrip()
+    m = _BULLET.match(line)
+    if m:
+        rest = line[m.end():].rstrip()
+        return m[1] + '・' + rest if rest else ''
+    return '・' + line.rstrip()
 
 
 def report_body(record, result, secrets):
     answer = result.get('answer') or {}
     summary = _lines(answer.get('summary') or result.get('reason') or '（まとめがありません）', 1500)
-    # Stage 1 fix (E): みに's own list marker is dropped, so a line is 「・…」 and not 「・- …」.
-    summary = '\n'.join('・' + _LIST_MARK.sub('', line, count=1) for line in summary.splitlines()
-                        if _LIST_MARK.sub('', line, count=1).strip()) or '・（まとめがありません）'
+    summary = '\n'.join(out for out in (_report_line(line) for line in summary.splitlines() if line.strip())
+                        if out) or '・（まとめがありません）'
     ev = ['run=' + record['run_id'], 'thread=' + (result.get('thread_id') or 'なし'),
           'stdout_sha256=' + (record.get('exit') or {}).get('stdout_sha256', 'なし'),
           'answer_sha256=' + (result.get('answer_sha256') or 'なし'),

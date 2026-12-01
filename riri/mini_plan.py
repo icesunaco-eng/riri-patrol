@@ -35,7 +35,8 @@ def page_id_of(url):
 
 
 PAGE_FIELD_NO_ID = '案件ページのIDが読めない'
-PAGE_FIELD_MANY = '案件ページの欄にURLかページIDが2つ以上ある'
+PAGE_FIELD_MANY = '案件ページの欄に違うページIDが2つ以上ある'
+PAGE_FIELD_EXTRA_URL = '案件ページの欄に、ページIDのないURLがある'
 
 
 def page_field_problem(field):
@@ -43,74 +44,26 @@ def page_field_problem(field):
 
     4-2 reads the ID at the end of *the* URL.  A field with two URLs (💙20261129-3) used to give
     the last ID silently, so the case page and the case were decided from a page the requester
-    did not mean.  Two or more URLs or distinct IDs anywhere in the field now name no page."""
+    did not mean.  あいす's review (💚20261129-3, B): the IDs are normalized, so the same page
+    written twice (another host, with hyphens) is one page; two distinct IDs, or a URL with no
+    page ID beside the page, name no page (the other pages belong in 「使うもの」)."""
     if not isinstance(field, str) or not page_id_of(field):
         return PAGE_FIELD_NO_ID
-    urls = re.findall(r'https?://', field, re.IGNORECASE)
-    ids = {m.replace('-', '').lower() for m in _PAGE_ID_RE.findall(field)}
-    if len(urls) > 1 or len(ids) > 1:
+    if len({m.replace('-', '').lower() for m in _PAGE_ID_RE.findall(field)}) > 1:
         return PAGE_FIELD_MANY
+    for url in re.findall(r'https?://[^\s（）()〈〉「」、，,／]+', field, re.IGNORECASE):
+        if not _PAGE_ID_RE.search(url):
+            return PAGE_FIELD_EXTRA_URL
     return None
 
 
-# 「- 作業先: `~/keiba-prototype`（説明）」: a work target the case names (4-1-3 作業先の指示, 4-2).
-# An absolute path or one starting with ~/ (the home folder).
-_TARGET_LINE_RE = re.compile(r'^\s*(?:[-*・]\s*)?作業先\s*[:：]\s*(.+?)\s*$')
-MAX_TARGETS = 4
-
-
-def _target_value(text):
-    m = re.match(r'`([^`]+)`|(\S+)', text)
-    return (m[1] or m[2]).strip() if m else ''
-
-
-def check_targets(declared, *, home, deny=()):
-    """The work targets a run may read: (real paths, problems).
-
-    ``declared``: the 作業先 values of the case's AGENTS.md, in order.  A target is used only
-    when it is an existing directory inside the home folder (not the home itself) and not inside
-    a ``deny`` place (the secret places, the production and dedicated Codex homes, the run
-    folders).  A target that contains a secret place is fine: profile.sb denies the secret places
-    last, so they stay unreadable inside it.  ``problems`` is a list of (value, reason)."""
-    home_real = os.path.realpath(home)
-    deny_real = [os.path.realpath(d) for d in deny]
-    ok, problems, seen = [], [], set()
-    for value in declared:
-        raw = value[2:] if value.startswith('~/') else None
-        path = os.path.join(home, raw) if raw is not None else value
-        if not os.path.isabs(path):
-            problems.append((value, '絶対パスではない'))
-            continue
-        real = os.path.realpath(path)
-        if not os.path.isdir(real):
-            problems.append((value, 'フォルダがない'))
-            continue
-        if real == home_real or not real.startswith(home_real.rstrip('/') + '/'):
-            problems.append((value, 'ホームの中のフォルダではない'))
-            continue
-        if any(real == d or real.startswith(d.rstrip('/') + '/') for d in deny_real):
-            problems.append((value, '秘密の場所かりり・Codex の場所に重なる'))
-            continue
-        if real in seen:
-            continue
-        if len(ok) >= MAX_TARGETS:
-            problems.append((value, '作業先は' + str(MAX_TARGETS) + 'つまで'))
-            continue
-        seen.add(real)
-        ok.append(real)
-    return ok, problems
-
-
 def find_case(mini_dir, page_url):
-    """Returns ``{'kind': 'one'|'none'|'many'|'unreadable', 'folder': Path|None, 'reason': str}``.
-
-    For 'one' it also has ``primary`` (the folder's 「NotionページID:」, or None) and
-    ``declared_targets`` (the folder's 「作業先:」 values, in order)."""
+    """Returns ``{'kind': 'one'|'none'|'many'|'unreadable', 'folder': Path|None, 'reason': str}``."""
     problem = page_field_problem(page_url)
     if problem:
         return {'kind': 'none', 'folder': None, 'reason': problem}
     target = page_id_of(page_url)
-    hits, unreadable, extra = [], [], {}
+    hits, unreadable = [], []
     for group in ('案件', '独立監視'):
         base = Path(mini_dir) / group
         if not base.is_dir():
@@ -130,30 +83,22 @@ def find_case(mini_dir, page_url):
             except (OSError, UnicodeDecodeError):
                 unreadable.append(folder)     # a link, a FIFO, too large, not UTF-8, unreadable
                 continue
-            ids, primary, declared = set(), [], []
+            ids = set()
             for line in text.splitlines():
                 # Real AGENTS.md files write these as list items, often with the ID in backticks:
                 # 「- NotionページID: `416f…`（新しい依頼の「案件ページ」に使う）」
-                m = re.match(r'^\s*(?:[-*・]\s*)?(NotionページID|受付別名ID)\s*[:：]\s*(.+?)\s*$', line)
+                m = re.match(r'^\s*(?:[-*・]\s*)?(?:NotionページID|受付別名ID)\s*[:：]\s*(.+?)\s*$', line)
                 if m:
-                    found = _PAGE_ID_RE.findall(m[2])
-                    pid = page_id_of(m[2]) or (found[0].replace('-', '').lower() if len(found) == 1 else None)
+                    found = _PAGE_ID_RE.findall(m[1])
+                    pid = page_id_of(m[1]) or (found[0].replace('-', '').lower() if len(found) == 1 else None)
                     if pid:
                         ids.add(pid)
-                        if m[1] == 'NotionページID':
-                            primary.append(pid)
-                    continue
-                t = _TARGET_LINE_RE.match(line)
-                if t and _target_value(t[1]):
-                    declared.append(_target_value(t[1]))
             if target in ids:
                 hits.append(folder)
-                extra[folder] = {'primary': primary[0] if len(set(primary)) == 1 else None,
-                                 'declared_targets': declared}
     if unreadable:
         return {'kind': 'unreadable', 'folder': None, 'reason': 'シンボリックリンクか読めない AGENTS.md がある'}
     if len(hits) == 1:
-        return {'kind': 'one', 'folder': hits[0], 'reason': '', **extra[hits[0]]}
+        return {'kind': 'one', 'folder': hits[0], 'reason': ''}
     if not hits:
         return {'kind': 'none', 'folder': None, 'reason': '一致する案件がない'}
     return {'kind': 'many', 'folder': None, 'reason': '一致する案件が2つ以上ある'}
