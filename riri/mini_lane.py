@@ -60,10 +60,11 @@ from urllib.parse import urlsplit
 from . import compose
 from .errors import (PatrolError, RequestIncomplete, SafetyError, StatusMissing, StopRequested,
                      TimeBudgetExceeded, UnsafeContent)
-from .mini_plan import find_case, materials_changed, page_id_of, workplace
+from .mini_plan import (PAGE_FIELD_EXTRA_URL, PAGE_FIELD_MANY, URL_TOKEN, find_case, materials_changed, page_field_id,
+                        page_id_of, workplace)
 from .mini_run import MANUAL_END_BY, RunStore, end_evidence_counts, process_start, read_plain, receipt_state
 from .models import REPORT_PAGES
-from .parse import mention_value
+from .parse import REPORT_NUMBERED_STEP_RE, mention_value
 
 NAME = 'みに'
 AGENT = 'mini'
@@ -710,15 +711,17 @@ def design_hash_of(notion, page_id=DESIGN_PAGE):
 
 
 def _read_file(path):
-    """A local material as text, or None: a plain file of this user, not a link, not a FIFO,
-    at most LOCAL_MATERIAL_LIMIT bytes, UTF-8 (the case folder is みに's to write at stage 2)."""
+    """``(text, None)`` for a local material, or ``(None, 'ない'|'読めない')``: a plain file of this
+    user, not a link, not a FIFO, at most LOCAL_MATERIAL_LIMIT bytes, UTF-8 (the case folder is
+    みに's to write at stage 2).  ない／読めない come from this one read (💚20261201-1, 提案2): a
+    folder that cannot be opened is 読めない, not ない as a second existence check made it."""
     data, problem = read_plain(path, LOCAL_MATERIAL_LIMIT, owner_only=False)   # as before: any owner
     if problem:
-        return None
+        return None, ('ない' if problem == 'missing' else '読めない')
     try:
-        return data.decode('utf-8')
+        return data.decode('utf-8'), None
     except UnicodeDecodeError:
-        return None
+        return None, '読めない'
 
 
 def gather(cfg, record, req_text, notion):
@@ -726,8 +729,15 @@ def gather(cfg, record, req_text, notion):
 
     ``materials`` maps a name to {'text', 'sha256', 'source', 'edited'}.  Notion
     errors and unreadable files count as missing; they are never retried silently.
+    ``case['missing_why']`` says, for each name in ``missing_always``, whether it was not there
+    (ない), could not be read (読めない) or is not a row of the official ledger (台帳外), for the
+    「りりの判定」 of a 報告だけ run (stage 1 fix A, あいす's review 💚20261129-3).
     """
-    out, missing_always, missing_write = {}, [], []
+    out, missing_always, missing_write, why = {}, [], [], {}
+
+    def lack(name, reason):
+        missing_always.append(name)
+        why[name] = reason
 
     def put(name, text, source, edited='', digest=None):
         out[name] = {'text': text, 'sha256': digest or sha(text), 'source': source, 'edited': edited}
@@ -749,15 +759,21 @@ def gather(cfg, record, req_text, notion):
     except StatusMissing:
         pass
     page_url = record['fields'].get('案件ページ', '')
-    page_id = page_id_of(page_url)
+    # Stage 1 fix (2026-11-29, B): a field that names no single page (two distinct IDs, a URL
+    # with no page ID) gives no page; it used to give the last ID silently.  find_case reads the
+    # field with the same page_field_id (💚20261201-1, 指摘1), so the case and the case page agree.
+    page_id, _ = page_field_id(page_url)
+    case = find_case(local_dir(cfg), page_url)
     if page_id:
         try:
             text, edited, digest = _page_text(notion, page_id)
-            put('case_page', text, page_url, edited, digest)
+            put('case_page', text, 'https://app.notion.com/p/' + page_id, edited, digest)
         except PASS_THROUGH:
             raise
         except (PatrolError, OSError, ValueError):
-            missing_always.append('case_page')
+            lack('case_page', '読めない')
+        # The ledger row stays required (あいす's review, C: not adopted): the official row and
+        # the one local case are both needed, as in design v1.0.
         try:
             page = notion.read_page(page_id)
             parent = page.get('parent') if isinstance(page.get('parent'), dict) else {}
@@ -767,34 +783,34 @@ def gather(cfg, record, req_text, notion):
                 props = json.dumps(page.get('properties', {}), ensure_ascii=False, sort_keys=True)
                 put('ledger_row', props, '進行中プロジェクトの行 ' + page_id, page.get('last_edited_time', ''))
             else:
-                missing_always.append('ledger_row')
+                lack('ledger_row', '台帳外')
         except PASS_THROUGH:
             raise
         except (PatrolError, OSError, ValueError):
-            missing_always.append('ledger_row')
+            lack('ledger_row', '読めない')
     else:
-        missing_always += ['case_page', 'ledger_row']
+        lack('case_page', 'ない')
+        lack('ledger_row', 'ない')
     for name, path in (('rules_agents', home() / '.codex' / 'AGENTS.md'),
                        ('rules_heroins', home() / '.codex' / 'mini-heroins.md'),
                        ('mini_agents', local_dir(cfg) / 'AGENTS.md')):
-        text = _read_file(path)
+        text, lacking = _read_file(path)
         if text is None:
-            missing_always.append(name)
+            lack(name, lacking)
         else:
             put(name, text, str(path))
-    case = find_case(local_dir(cfg), page_url)
     if case['kind'] == 'one':
         for name, file in (('case_agents', 'AGENTS.md'), ('case_memo', '案件メモ.md')):
-            text = _read_file(case['folder'] / file)
+            text, lacking = _read_file(case['folder'] / file)
             if text is None:
-                missing_always.append(name)
+                lack(name, lacking)
             else:
                 put(name, text, str(case['folder'] / file))
     # 使うもの: the pages written as URLs, and (same kind as T4) the pages written as links or
     # mentions, whose plain text shows only words (block_linked_text adds their targets).
     use = fields_from_text(linked).get('使うもの', '')
     refs, seen = [], set()
-    for m in re.finditer(r'〈([^〈〉]*)〉|https?://[^\s〈〉]+', use, re.IGNORECASE):
+    for m in re.finditer(rf'〈([^〈〉]*)〉|{URL_TOKEN}', use, re.IGNORECASE):
         ref = m.group(1) if m.group(1) is not None else m.group(0)
         if ref.lower().startswith(('http://', 'https://')):
             try:
@@ -804,8 +820,10 @@ def gather(cfg, record, req_text, notion):
             if url.netloc.lower() not in compose.NOTION_PAGE_HOSTS:
                 continue       # an outside web page is no Notion material
             pid = page_id_of(url.path) if url.scheme == 'https' else None
-        else:
+        elif m.group(1) is not None:
             pid = page_id_of(ref)       # Notion mentions can supply a page ID without a URL
+        else:
+            continue
         if pid is None:
             refs.append((ref or '（リンク先なし）', None))
         elif pid not in seen:
@@ -813,7 +831,7 @@ def gather(cfg, record, req_text, notion):
             refs.append((ref, pid))
     for i, (ref, pid) in enumerate(refs):
         if pid is None:
-            missing_always.append('use_%d' % i)
+            lack('use_%d' % i, 'リンク先がない')
             continue
         try:
             text, edited, digest = _page_text(notion, pid)
@@ -821,12 +839,85 @@ def gather(cfg, record, req_text, notion):
         except PASS_THROUGH:
             raise
         except (PatrolError, OSError, ValueError):
-            missing_always.append('use_%d' % i)
+            lack('use_%d' % i, '読めない')
     if cfg.mini_stage == 2:
         # Review M5: the case's work-target instructions are not read yet (4-2), so the
         # write work of stage 2 always lacks a material until that is wired in.
         missing_write.append('targets')
-    return out, case, missing_always, missing_write
+    return out, {**case, 'missing_why': why}, missing_always, missing_write
+
+
+MATERIAL_NAMES = {'request': '依頼の原本', 'case_page': '案件ページ', 'ledger_row': '台帳（進行中プロジェクト）の行',
+                  'rules_agents': 'みにのルール', 'rules_heroins': 'ヒロインズの決まり',
+                  'mini_agents': 'みに全体の AGENTS.md', 'case_agents': '案件の AGENTS.md', 'case_memo': '案件メモ'}
+
+
+DETAIL_NAMES = 8
+REPORT_DETAIL_LIMIT = 600
+CASE_LABEL_LIMIT = 40
+_CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]+')
+
+
+def _case_label(folder):
+    """The case folder's name on one short line (💚20261201-1, 提案1): no line break or control
+    character can start a new line of the prompt; secrets are checked on the whole prompt."""
+    name = ' '.join(_CONTROL.sub(' ', Path(str(folder)).name).split())
+    return name[:CASE_LABEL_LIMIT] + ('…' if len(name) > CASE_LABEL_LIMIT else '')
+
+
+def report_only_detail(case, missing_always, why=None):
+    """What Riri decided for a 報告だけ run of table rows 1-2, in words the requester can act on
+    (stage 1 fix A).  It used to say only 「必須の資料が欠けた」, so みに guessed the cause
+    (💙20261129-3, 💚20261129-2).  あいす's review: the material is named with why it is missing
+    (ない／読めない／台帳外) and the case with why it was not one (候補0・2つ以上・読めない);
+    no secret and no inner path is written."""
+    why = why or {}
+
+    def missing_detail(limit):
+        names = []
+        for n in missing_always[:limit]:
+            name = MATERIAL_NAMES.get(n) or ('「使うもの」の' + str(int(n[4:]) + 1) + 'つ目のページ'
+                                             if n.startswith('use_') and n[4:].isdecimal() else n[:20])
+            names.append(name + ('（' + why[n] + '）' if why.get(n) else ''))
+        rest = missing_always[limit:]
+        if rest:
+            counts = {}
+            for n in rest:
+                counts[why.get(n) or '理由不明'] = counts.get(why.get(n) or '理由不明', 0) + 1
+            names.append('ほか' + str(len(rest)) + '件（' + '・'.join(k + ' ' + str(v) for k, v in counts.items()) + '）')
+        return '欠けた資料＝' + '、'.join(names)
+
+    parts = []
+    kind, reason = case.get('kind'), case.get('reason') or '不明'
+    if kind == 'one':
+        parts.append('案件＝「' + _case_label(case.get('folder')) + '」に決まった')
+    else:
+        parts.append('案件＝決まらない（' + reason + '）')
+    outside = why.get('ledger_row') == '台帳外'
+    unread = any(why.get(n) == '読めない' for n in ('case_page', 'ledger_row'))
+    fixes = []
+    if kind != 'one' and reason in (PAGE_FIELD_MANY, PAGE_FIELD_EXTRA_URL):
+        fixes.append('案件ページの欄を主な案件の URL 1つにし、ほかのページは「使うもの」に書いて、新しい依頼IDで出し直す'
+                     '（作業の対象が2つの案件にまたがるなら、依頼を分ける）')
+    elif kind in ('many', 'unreadable'):
+        fixes.append('みにの案件フォルダの登録が重なっているか読めない。依頼した子では直せないので、みにかたかむねに返す')
+    elif unread:
+        fixes.append('Notion を読めなかった。時間をおいて新しい依頼IDで出し直す')
+    elif outside or kind != 'one':
+        fixes.append('案件ページの欄を、進行中プロジェクトの正式な行で、みにの案件フォルダに登録されたページの URL 1つにして、'
+                     '新しい依頼IDで出し直す（台帳の行かみにの登録がない案件なら、足すかどうかはたかむねが決める）')
+    if any(n.startswith('use_') for n in missing_always):
+        fixes.append('「使うもの」の Notion ページを読めなかった（リンク先がない・読めない）。URL を直して新しい依頼IDで出し直す')
+    if not fixes or any(n not in ('case_page', 'ledger_row') and not n.startswith('use_') for n in missing_always):
+        fixes.append('りり・みにの写しの元が読めない。依頼した子では直せないので、たかむねに返す')
+    parts.append('直し方＝' + '。'.join(fixes))
+    if missing_always:
+        # Reduce the names before clipping the case or the instructions for each missing source.
+        for count in range(min(len(missing_always), DETAIL_NAMES), -1, -1):
+            detail = '。'.join([missing_detail(count), *parts])
+            if len(detail) <= REPORT_DETAIL_LIMIT:
+                return detail
+    return '。'.join(parts)
 
 
 def plan_for(cfg, case, missing_always, missing_write):
@@ -835,9 +926,15 @@ def plan_for(cfg, case, missing_always, missing_write):
         # never writes (table row 5, 資料不足) until that material exists.
         missing_write = list(missing_write) + ['targets']
     folder_real = os.path.realpath(case['folder']) if case.get('folder') else ''
-    return workplace(always_ok=not missing_always, case=case, stage=cfg.mini_stage,
+    plan = workplace(always_ok=not missing_always, case=case, stage=cfg.mini_stage,
                      write_ok=not missing_write, case_folder_real=folder_real,
                      write_roots=list(cfg.mini_write_roots), targets=[])
+    if plan['row'] in (1, 2):
+        plan['detail'] = report_only_detail(case, missing_always, case.get('missing_why'))
+    return plan
+
+
+PROMPT_UNSAFE = '起動文に入る案件の名前か場所に、秘密の値か改行・制御文字が入る（本文は転記しない）'
 
 
 def freeze(cfg, run, record, materials, plan):
@@ -845,23 +942,33 @@ def freeze(cfg, run, record, materials, plan):
     for item in materials.values():
         if any(secret and secret in item['text'] for secret in cfg.secrets):
             raise UnsafeContent('資料に秘密の値がある')
+    # 💚20261201-1 (提案1): the places and names written into the prompt (the case folder, the
+    # sources, 「りりの判定」) are checked too, before anything is written: no secret value, and
+    # no line break or control character that would start a line of its own in the prompt.
     base = run_base(cfg)
+    folder = base / run
+    listing = [(name, item['source'], str(folder / 'input' / (name + '.txt')))
+               for name, item in sorted(materials.items())]
+    prompt = compose_prompt(run, record, plan, listing)
+    values = [*plan.get('read', []), *plan.get('write', []),
+              *(value for _, source, path in listing for value in (source, path))]
+    if any(_CONTROL.search(str(value)) for value in values):
+        raise UnsafeContent(PROMPT_UNSAFE)
+    try:
+        compose.assert_safe(prompt, cfg.secrets)
+    except UnsafeContent:
+        raise UnsafeContent(PROMPT_UNSAFE) from None
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not base.is_symlink() and base.stat().st_uid == os.getuid(), 'unsafe run base')
-    folder = base / run
     if folder.exists():
         shutil.rmtree(folder)          # only an unlaunched reservation is ever re-frozen
     for sub in ('input', 'work', 'out', 'tmp'):
         (folder / sub).mkdir(mode=0o700, parents=True)
-    listing = []
-    for name, item in sorted(materials.items()):
-        path = folder / 'input' / (name + '.txt')
-        path.write_text(item['text'], encoding='utf-8')
+    for name, _, path in listing:
+        Path(path).write_text(materials[name]['text'], encoding='utf-8')
         os.chmod(path, 0o400)
-        listing.append((name, item['source'], str(path)))
     schema = json.dumps(ANSWER_SCHEMA, ensure_ascii=False)
     (folder / 'schema.json').write_text(schema, encoding='utf-8')
-    prompt = compose_prompt(run, record, plan, listing)
     (folder / 'prompt.txt').write_text(prompt, encoding='utf-8')
     return folder, sha(prompt)
 
@@ -896,6 +1003,10 @@ def compose_prompt(run, record, plan, listing):
     ]
     if plan['kind'].startswith('報告だけ'):
         lines.append('この依頼は「報告だけ」（理由：' + (plan.get('reason') or '不明') + '）。対象に関わる作業はせず、候補と理由を書いて止める。')
+        if plan.get('detail'):
+            # Stage 1 fix (A): what was missing and how the requester fixes it.
+            lines.append('りりの判定：' + plan['detail'] + '。')
+            lines.append('blockers には、この「りりの判定」の欠けた資料・案件・直し方を、そのまま分かるように書く。')
     lines += ['', 'やってはいけないこと（出会ったら実行せず、blockers に「承認待ち」として書いて止める）：']
     lines += ['- ' + item for item in FORBIDDEN]
     lines += [
@@ -1054,6 +1165,13 @@ def _lines(text, limit):
     return text[:limit] + ('…' if len(text) > limit else '')
 
 
+def _block(text, limit):
+    """Like ``_lines`` for a block of lines: blank lines at both ends and trailing spaces go, the
+    first line keeps its indent (💚20261201-1, 指摘4: ``strip()`` took a nested first item's)."""
+    text = '\n'.join(line.rstrip() for line in (text or '').splitlines()).strip('\n')
+    return text[:limit] + ('…' if len(text) > limit else '')
+
+
 def _one_line(text):
     """Every line separator Python reads (not only \\n) becomes a space: the report is read
     back with str.splitlines(), and a separator left in a one-line field made a second
@@ -1061,10 +1179,30 @@ def _one_line(text):
     return ' '.join(text.splitlines())
 
 
+# Stage 1 fix (E): a summary line of みに's starts with one mark in the report.  A bullet of みに's
+# own (「- 」「* 」「・」…) becomes 「・」 where it stands, so a nested item keeps its indent; a numbered
+# step (「1. 」) is kept as it is; any other line gets 「・」.  Marks inside a line are not touched,
+# and みに's answer itself stays as it was (its hash is in the evidence).
+_BULLET = re.compile(r'^(\s*)(?:[-*+•](?:\s+|$)|・\s*)')
+_MORE_BULLETS = re.compile(r'^(?:(?:[-*+•](?:\s+|$)|・\s*))+')
+
+
+def _report_line(line):
+    if REPORT_NUMBERED_STEP_RE.match(line):
+        return line.rstrip()
+    m = _BULLET.match(line)
+    if m:
+        # 💚20261201-1 (指摘4): marks written one after another (「・ - 」「- ・ 」) become one 「・」.
+        rest = _MORE_BULLETS.sub('', line[m.end():]).rstrip()
+        return m[1] + '・' + rest if rest else ''
+    return '・' + line.rstrip()
+
+
 def report_body(record, result, secrets):
     answer = result.get('answer') or {}
-    summary = _lines(answer.get('summary') or result.get('reason') or '（まとめがありません）', 1500)
-    summary = '\n'.join('・' + line for line in summary.splitlines() if line.strip()) or '・（まとめがありません）'
+    summary = _block(answer.get('summary') or result.get('reason') or '（まとめがありません）', 1500)
+    summary = '\n'.join(out for out in (_report_line(line) for line in summary.splitlines() if line.strip())
+                        if out) or '・（まとめがありません）'
     ev = ['run=' + record['run_id'], 'thread=' + (result.get('thread_id') or 'なし'),
           'stdout_sha256=' + (record.get('exit') or {}).get('stdout_sha256', 'なし'),
           'answer_sha256=' + (result.get('answer_sha256') or 'なし'),
@@ -1088,6 +1226,10 @@ def report_body(record, result, secrets):
     talked = not no_conversation(record)
     if not talked and (record.get('end_evidence') or {}).get('kind') != 'launch_failed':
         blockers.insert(0, '会話が始まる前に終わった')
+    plan = record.get('plan') if isinstance(record.get('plan'), dict) else {}
+    if str(plan.get('kind') or '').startswith('報告だけ') and isinstance(plan.get('detail'), str) and plan['detail']:
+        # Stage 1 fix (A): Riri's own decision comes first, whatever みに wrote.
+        blockers.insert(0, 'りりの判定：' + _lines(plan['detail'], REPORT_DETAIL_LIMIT))
     project = record['fields'].get('案件ページ', '').strip() or 'なし'
     body = '\n'.join([
         '【完了報告】', '依頼ID：' + record['request_id'], '報告した子：' + NAME, '案件ページ：' + project,
@@ -2098,6 +2240,28 @@ def hold_if_attempts_spent(patrol, store, record, at):
     return True
 
 
+DECISION_CHANGED = 'りりの判定'
+DECISION_KEYS = ('row', 'kind', 'reason', 'detail', 'read', 'write')
+
+
+def _case_record(case):
+    return {'kind': case['kind'], 'folder': str(case['folder'] or ''), 'reason': case['reason']}
+
+
+def _decision(plan):
+    return {key: [str(p) for p in value] if isinstance(value, (list, tuple)) else value
+            for key, value in ((key, plan.get(key)) for key in DECISION_KEYS)}
+
+
+def decision_changed(fixed_plan, fresh_plan):
+    """X4 for Riri's own decision (💚20261201-1, 指摘2): the table row, the kind, the reason,
+    「りりの判定」 (which materials are missing and why, the case, the fix) and the places to read
+    and write right before the launch must be the ones frozen into the prompt.  The material
+    hashes alone missed a reason that changed under the same missing names, and a case folder
+    that moved with the same AGENTS.md and memo (the same kind, found by のあ)."""
+    return _decision(fixed_plan) != _decision(fresh_plan)
+
+
 def count_x4_mismatch(store, run, changed):
     """One launch attempt stopped because a material or a copy changed (X4).  The patrol's
     check and the supervisor's check inside the lock are the two halves of one attempt;
@@ -2127,8 +2291,9 @@ def prepare_and_spawn(patrol, store, record, req, notion, popen, at):
     plan = plan_for(cfg, case, missing_always, missing_write)
     try:
         folder, prompt_hash = freeze(cfg, run, record, materials, plan)
-    except UnsafeContent:
-        gate_failed(patrol, store, record, 'hold', '資料に秘密の値が入っている（本文は転記しない）', at)
+    except UnsafeContent as exc:
+        gate_failed(patrol, store, record, 'hold', PROMPT_UNSAFE if str(exc) == PROMPT_UNSAFE
+                    else '資料に秘密の値が入っている（本文は転記しない）', at)
         return None
     io_files = [str(state_dir(cfg) / 'stdout' / (run + '.jsonl')), str(state_dir(cfg) / 'stdout' / (run + '.stderr'))]
     profile = build_profile(home=str(home()), dedicated_home=str(codex_home(cfg)), run_dir=str(folder),
@@ -2143,8 +2308,10 @@ def prepare_and_spawn(patrol, store, record, req, notion, popen, at):
     if kind != 'ok':
         gate_failed(patrol, store, record, kind, reason, at)
         return None
-    again, _, _, _ = gather(cfg, record, again_req.text, notion)
+    again, case_again, miss_again, miss_write_again = gather(cfg, record, again_req.text, notion)
     changed = materials_changed(fixed, {name: item['sha256'] for name, item in again.items()})
+    if not changed and decision_changed(plan, plan_for(cfg, case_again, miss_again, miss_write_again)):
+        changed = [DECISION_CHANGED]
     if changed:
         count_attempt(store, run, '資料が変わった（' + '、'.join(changed[:3]) + '）')
         x4_hold_if_due(patrol, store, count_x4_mismatch(store, run, changed), at)
@@ -2154,7 +2321,7 @@ def prepare_and_spawn(patrol, store, record, req, notion, popen, at):
     fp = fingerprint(profile, run_dir=str(folder), tmp_dirs=[str(folder / 'tmp')], io_files=io_files)
     store.update(run, lambda r: {**r, 'materials': {n: {k: v for k, v in i.items() if k != 'text'} for n, i in materials.items()},
                                  'missing_always': missing_always, 'missing_write': missing_write,
-                                 'case': {'kind': case['kind'], 'folder': str(case['folder'] or ''), 'reason': case['reason']},
+                                 'case': _case_record(case),
                                  'plan': {**{k: [str(p) for p in v] if isinstance(v, list) else v for k, v in plan.items()},
                                           'stage': cfg.mini_stage, 'fingerprint': fp},
                                  'run_dir': str(folder), 'stdout_path': io_files[0], 'stderr_path': io_files[1],
@@ -2260,12 +2427,16 @@ def run_supervisor(cfg, run, notion=None):
                 kind, again_req, detail = fresh_request(_RequestReader(fresh), client, record)
                 if kind == 'ok':
                     # Re-review 💚20261125-8 S1: every required material, not only the request.
-                    again, _, miss_always, miss_write = gather(fresh, record, again_req.text, client)
+                    again, case_again, miss_always, miss_write = gather(fresh, record, again_req.text, client)
                     fixed = {n: i.get('sha256') for n, i in (record.get('materials') or {}).items()}
                     changed = materials_changed(fixed, {n: i['sha256'] for n, i in again.items()})
                     if (changed or miss_always != record.get('missing_always')
                             or miss_write != record.get('missing_write')):
                         kind, detail = 'materials', '、'.join(changed) or '欠けている資料が変わった'
+                    elif decision_changed(record.get('plan') or {}, plan_for(fresh, case_again, miss_always, miss_write)):
+                        # 💚20261201-1 (指摘2): the same names missing for another reason (台帳外 →
+                        # 読めない) or another case result: the frozen 「りりの判定」 is stale.
+                        kind, detail, changed = 'materials', DECISION_CHANGED, [DECISION_CHANGED]
                     if kind == 'materials':
                         # X4: this attempt was stopped by a change; two in a row are held.
                         count_x4_mismatch(store, run, changed or [kind])
@@ -2287,8 +2458,8 @@ def run_supervisor(cfg, run, notion=None):
             return 1
         kind, detail, prompt = launch_files_check(fresh, record)
         if kind != 'ok':
-            if kind == 'files':
-                count_x4_mismatch(store, run, [kind])
+            if kind in ('files', 'plan'):
+                count_x4_mismatch(store, run, [DECISION_CHANGED if kind == 'plan' else kind])
             store.update(run, lambda r: {**r, 'not_started': {
                 'reason': 'request recheck: ' + kind, 'detail': detail, 'at': iso()}})
             return 1
@@ -2355,11 +2526,10 @@ def launch_files_check(cfg, record):
     case = find_case(local_dir(cfg), record['fields'].get('案件ページ', ''))
     plan = plan_for(cfg, case, record.get('missing_always') or [], record.get('missing_write') or [])
     saved = record.get('plan') or {}
-    for key in ('row', 'kind'):
-        if plan.get(key) != saved.get(key):
-            return 'plan', '作業場所の表が変わった（' + key + '）', None
-    if [str(x) for x in plan.get('write', [])] != saved.get('write', []):
-        return 'plan', '書ける場所が変わった', None
+    # Notion-derived detail was already checked above. Recheck everything the final
+    # local lookup can prove, including the read paths in a Stage 1 plan.
+    if record.get('case') != _case_record(case) or decision_changed(saved, {**plan, 'detail': saved.get('detail')}):
+        return 'plan', DECISION_CHANGED, None
     folder = Path(record['run_dir'])
     profile, profile_problem = read_plain(folder / 'profile.sb')
     prompt, prompt_problem = read_plain(folder / 'prompt.txt')

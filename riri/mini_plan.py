@@ -11,68 +11,138 @@ Design: みに wake design v1.0 (Notion), 4-1-3 / 4-2 / 4-3.
 """
 import os
 import re
+import stat
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from .compose import NOTION_PAGE_HOSTS
 from .mini_run import end_evidence_counts, read_plain
 
 # A case folder's AGENTS.md is read for its page IDs.  At stage 2 みに can write its case folder,
 # so a FIFO, a link or a huge file there must not stop or flood the reader.
 CASE_AGENTS_LIMIT = 1024 * 1024
 
-_PAGE_ID_RE = re.compile(r'([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')
+# A page ID is a whole hex run: 32 hex digits, or the 8-4-4-4-12 form.  A longer run is no page ID
+# (💚20261201-1, 指摘1: a 33rd digit used to be dropped silently and the rest taken as an ID).
+_PAGE_ID_RE = re.compile(r'(?<![0-9a-fA-F])([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+                         r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?![0-9a-fA-F])')
+_PAGE_PATH_TAIL = re.compile(rf'(?:.+-)?{_PAGE_ID_RE.pattern}')
 
 
 def page_id_of(url):
-    """Lower-case, hyphen-less 32-hex ID at the end of the URL path, or None."""
+    """The normalized ID from a Notion URL, a path, or a bare ID."""
     if not isinstance(url, str):
         return None
-    path = re.split(r'[?#]', url.strip(), maxsplit=1)[0].rstrip('/')
-    tail = path.rsplit('/', 1)[-1]
-    found = _PAGE_ID_RE.findall(tail)
-    if not found:
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
         return None
-    return found[-1].replace('-', '').lower()
+    if (parts.scheme or parts.netloc) and (parts.scheme != 'https' or parts.netloc.lower() not in NOTION_PAGE_HOSTS):
+        return None
+    tail = parts.path.rstrip('/').rsplit('/', 1)[-1]
+    match = _PAGE_PATH_TAIL.fullmatch(tail)
+    return match[1].replace('-', '').lower() if match else None
+
+
+PAGE_FIELD_NO_ID = '案件ページのIDが読めない'
+PAGE_FIELD_MANY = '案件ページの欄に違うページIDが2つ以上ある'
+PAGE_FIELD_EXTRA_URL = '案件ページの欄に、ページIDのないURLがある'
+
+# Brackets, whitespace and prose separators end a URL. In a query or fragment, an ASCII
+# comma or semicolon stays in the URL unless another absolute URL begins immediately after it.
+_FIELD_URL_END = r'\s<>\[\]［］（）()〈〉「」『』、。，／；｜|'
+_URL_SCHEME = r'[a-z][a-z0-9+.-]*://'
+URL_TOKEN = rf'{_URL_SCHEME}[^{_FIELD_URL_END},;?#]*(?:[?#](?:[^{_FIELD_URL_END},;]|[,;](?!{_URL_SCHEME}))*)?'
+_FIELD_URL_RE = re.compile(URL_TOKEN, re.IGNORECASE)
+
+
+def _norm(found):
+    return {m.replace('-', '').lower() for m in found}
+
+
+def page_field_id(field):
+    """``(page_id, None)`` when the 案件ページ field names exactly one page, else ``(None, problem)``.
+
+    Stage 1 fix B (2026-11-29, あいす's review 💚20261129-3): the same page written twice (another
+    host, with hyphens) is one page; two distinct IDs, or a URL with no page ID beside the page,
+    name no page (the other pages belong in 「使うもの」).
+
+    💚20261201-8 (指摘2・3): read each Notion URL's path and ignore its query and fragment.
+    IDs written outside URLs count too. The page lookup and case match use the same result."""
+    if not isinstance(field, str):
+        return None, PAGE_FIELD_NO_ID
+    ids, bare_url = set(), False
+    for m in _FIELD_URL_RE.finditer(field):
+        path_id = page_id_of(m.group(0))
+        if path_id is None:
+            bare_url = True
+            continue
+        ids.add(path_id)
+    ids |= _norm(_PAGE_ID_RE.findall(_FIELD_URL_RE.sub(' ', field)))
+    if len(ids) > 1:
+        return None, PAGE_FIELD_MANY
+    if bare_url and ids:
+        return None, PAGE_FIELD_EXTRA_URL
+    if not ids:
+        return None, PAGE_FIELD_NO_ID
+    return ids.pop(), None
+
+
+def page_field_problem(field):
+    """Why the 案件ページ field names no single page, or None (see ``page_field_id``)."""
+    return page_field_id(field)[1]
+
+
+_CASE_ID_LINE = re.compile(r'^\s*(?:[-*・]\s*)?(?:NotionページID|受付別名ID)\s*[:：]\s*(.+?)\s*$')
+_DECLARED_ID = re.compile(rf'(?P<quote>`?){_PAGE_ID_RE.pattern}(?P=quote)(?=\s|[（(]|$)')
+
+
+def _case_ids(text):
+    ids = set()
+    for line in text.splitlines():
+        entry = _CASE_ID_LINE.match(line)
+        if entry:
+            # A backticked or bare ID can be followed by a note with other references.
+            declared = _DECLARED_ID.match(entry[1])
+            page_id = declared[2].replace('-', '').lower() if declared else page_field_id(entry[1])[0]
+            if page_id:
+                ids.add(page_id)
+    return ids
 
 
 def find_case(mini_dir, page_url):
     """Returns ``{'kind': 'one'|'none'|'many'|'unreadable', 'folder': Path|None, 'reason': str}``."""
-    target = page_id_of(page_url)
-    if not target:
-        return {'kind': 'none', 'folder': None, 'reason': '案件ページのIDが読めない'}
-    hits, unreadable = [], []
-    for group in ('案件', '独立監視'):
-        base = Path(mini_dir) / group
-        if not base.is_dir():
-            continue
-        for folder in sorted(base.iterdir()):
-            agents = folder / 'AGENTS.md'
-            if not folder.is_dir() or not os.path.lexists(agents):
-                continue
-            if folder.is_symlink():
-                unreadable.append(folder)
-                continue
-            data, problem = read_plain(agents, CASE_AGENTS_LIMIT, owner_only=False)   # as before: any owner
+    target, problem = page_field_id(page_url)
+    if problem:
+        return {'kind': 'none', 'folder': None, 'reason': problem}
+    hits = []
+    try:
+        for group in ('案件', '独立監視'):
+            base = Path(mini_dir) / group
             try:
+                base_mode = base.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(base_mode):
+                raise NotADirectoryError(base)
+            for folder in base.iterdir():
+                try:
+                    mode = folder.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(mode):
+                    raise OSError('case directory is a symlink')
+                if not stat.S_ISDIR(mode):
+                    continue
+                data, problem = read_plain(folder / 'AGENTS.md', CASE_AGENTS_LIMIT, owner_only=False)
+                if problem == 'missing':
+                    continue
                 if problem:
                     raise OSError(problem)
-                text = data.decode('utf-8')
-            except (OSError, UnicodeDecodeError):
-                unreadable.append(folder)     # a link, a FIFO, too large, not UTF-8, unreadable
-                continue
-            ids = set()
-            for line in text.splitlines():
-                # Real AGENTS.md files write these as list items, often with the ID in backticks:
-                # 「- NotionページID: `416f…`（新しい依頼の「案件ページ」に使う）」
-                m = re.match(r'^\s*(?:[-*・]\s*)?(?:NotionページID|受付別名ID)\s*[:：]\s*(.+?)\s*$', line)
-                if m:
-                    found = _PAGE_ID_RE.findall(m[1])
-                    pid = page_id_of(m[1]) or (found[0].replace('-', '').lower() if len(found) == 1 else None)
-                    if pid:
-                        ids.add(pid)
-            if target in ids:
-                hits.append(folder)
-    if unreadable:
-        return {'kind': 'unreadable', 'folder': None, 'reason': 'シンボリックリンクか読めない AGENTS.md がある'}
+                if target in _case_ids(data.decode('utf-8')):
+                    hits.append(folder)
+    except (OSError, UnicodeDecodeError):
+        return {'kind': 'unreadable', 'folder': None, 'reason': '案件フォルダーか AGENTS.md にリンクまたは読めないものがある'}
     if len(hits) == 1:
         return {'kind': 'one', 'folder': hits[0], 'reason': ''}
     if not hits:
