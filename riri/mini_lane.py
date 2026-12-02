@@ -116,7 +116,7 @@ FORBIDDEN = ('支払い・課金', '認証情報・トークン・パスワー�
 
 ANSWER_SCHEMA = {
     'type': 'object', 'additionalProperties': False,
-    'required': ['run_id', 'final', 'result', 'summary', 'artifacts', 'unverified', 'blockers', 'next'],
+    'required': ['run_id', 'final', 'result', 'summary', 'artifacts', 'unverified', 'blockers', 'next', 'report'],
     'properties': {
         'run_id': {'type': 'string'},
         'final': {'type': 'boolean'},
@@ -126,8 +126,21 @@ ANSWER_SCHEMA = {
         'unverified': {'type': 'string'},
         'blockers': {'type': 'string'},
         'next': {'type': 'string'},
+        # 2026-12-02 たかむね決定：みにが完了報告の全文を書き、りりは書き換えずに載せる。
+        'report': {'type': 'string'},
     },
 }
+# The answer of a run prepared before ``report`` was added (its frozen schema.json has no
+# ``report``): it still counts, and its report has no full text.
+ANSWER_KEYS_BEFORE_REPORT = frozenset(ANSWER_SCHEMA['required']) - {'report'}
+
+# The full text of みに's report (the answer's ``report``), placed after やったこと.
+REPORT_FULL_LIMIT = 12000
+FULL_REPORT_HEADING = 'みにの報告（全文）：'
+FULL_REPORT_CUT = '…（ここで切った。続きは成果物のファイル）'
+FULL_REPORT_UNSAFE = '（みにの全文は、安全の検査に通らなかったので載せていない。成果物のファイルを見る）'
+# Design 5-1: Riri checks the files the answer names (in the run's out/ and work/ only).
+ARTIFACT_LIMIT = 16 * 1024 * 1024
 
 
 def now():
@@ -1009,12 +1022,25 @@ def compose_prompt(run, record, plan, listing):
             lines.append('blockers には、この「りりの判定」の欠けた資料・案件・直し方を、そのまま分かるように書く。')
     lines += ['', 'やってはいけないこと（出会ったら実行せず、blockers に「承認待ち」として書いて止める）：']
     lines += ['- ' + item for item in FORBIDDEN]
+    # 2026-12-02 たかむね決定：the report used to come back 一部完了 every time, because みに's own
+    # rules say to post the report to Notion and this prompt only said Notion writes are forbidden.
+    lines += [
+        '',
+        '完了報告：りりがこの最後の返事から作り、みにの名前で「みにの完了報告」に載せる（みにが Notion に書く必要はない）。'
+        '載せられないことを理由に、result を承認待ち・一部完了にしない。'
+        'result は依頼の作業そのものの結果で決める（全部できた＝完了、この run ではできない作業が残った＝一部完了）。',
+        'report には、完了報告に載せる本文の全文を書く（依頼の「期待する結果」が求める判定・指摘・再現の手順・直し方の案など）。'
+        'りりは書き換えずに載せる（' + str(REPORT_FULL_LIMIT) + '字まで）。'
+        '【完了報告】の見出しと、依頼ID・報告した子・結果などの欄は書かない（りりが付ける）。',
+        'artifacts に書いたものは、りりが確かめる。確かめられるのは、この run の out か work に作ったファイルの絶対パスだけ'
+        '（ほかのものが入ると「一部完了（成果物を確かめられない）」になる）。',
+    ]
     lines += [
         '',
         '最後の返事は、決まった形の JSON だけにする：run_id は "' + run + '"、final は true、'
-        'result は 完了／一部完了／できなかった／承認待ち のどれか、summary はやったこと、'
+        'result は 完了／一部完了／できなかった／承認待ち のどれか、summary はやったこと（短いまとめ）、'
         'artifacts は作ったもの（ファイルの絶対パス・ブランチ・PR・Notion の URL）、unverified は未確認のこと、'
-        'blockers は止まった理由（なければ「なし」）、next は次にやること。',
+        'blockers は止まった理由（なければ「なし」）、next は次にやること、report は完了報告の本文の全文。',
     ]
     return '\n'.join(lines) + '\n'
 
@@ -1022,7 +1048,9 @@ def compose_prompt(run, record, plan, listing):
 # ---------------------------------------------------------------- report (5-1, 5-2 第1版)
 
 def _validate(answer):
-    if set(answer) != set(ANSWER_SCHEMA['required']):
+    if set(answer) not in (set(ANSWER_SCHEMA['required']), set(ANSWER_KEYS_BEFORE_REPORT)):
+        return False
+    if 'report' in answer and not isinstance(answer['report'], str):
         return False
     if answer.get('result') not in STATUSES or not isinstance(answer.get('artifacts'), list):
         return False
@@ -1147,8 +1175,9 @@ def _outcome(cfg, record, ev):
     label = answer['result']
     if label == '承認待ち':
         label = '一部完了' if answer['artifacts'] else 'できなかった'
+    checked = confirm_artifacts(record, answer['artifacts'])
     label = grade({**answer, 'result': label}, final_signal_confirmed=signal,
-                  artifacts_confirmed=not answer['artifacts'])
+                  artifacts_confirmed=checked is not None)
     # Re-review 💚20261125-8 S2 / design §5: a run that was stopped is never 完了.
     # Re-review 💚20261125-16 T7: the end evidence fixes the label, whatever the answer says
     # (an answer of できなかった kept no word of the stop), as it does without an answer.
@@ -1156,8 +1185,35 @@ def _outcome(cfg, record, ev):
         label = '一部完了（STOPで中断）'
     elif ev.get('reason') == 'timeout':
         label = 'できなかった（時間切れ）'   # confirmed partial results would be needed for 一部完了
-    return {'label': label, 'reason': base_reason, 'answer': answer, 'thread_id': thread,
-            'final_signal': signal, 'answer_sha256': sha(json.dumps(answer, ensure_ascii=False, sort_keys=True))}
+    out = {'label': label, 'reason': base_reason, 'answer': answer, 'thread_id': thread,
+           'final_signal': signal, 'answer_sha256': sha(json.dumps(answer, ensure_ascii=False, sort_keys=True))}
+    if checked:
+        out['artifacts_checked'] = checked
+    return out
+
+
+def confirm_artifacts(record, artifacts):
+    """Design 5-1, the check of the artifacts (2026-12-02: it was never done, so every answer that
+    named a file came back 「一部完了（成果物を確かめられない）」).
+
+    Riri can check only what みに could make in its run: an ordinary file (not a link, not a FIFO,
+    not too large) whose real path is under the run's out/ or work/.  Returns each file's SHA-256
+    in the answer's order, or None when one of them cannot be checked (a branch, a PR, a page, a
+    relative path, a file elsewhere — the input copies and tmp/ included)."""
+    folder = Path(record['run_dir'])
+    roots = [os.path.realpath(folder / name) for name in ('out', 'work')]
+    checked = []
+    for item in artifacts:
+        if not isinstance(item, str) or not os.path.isabs(item) or os.path.islink(item):
+            return None
+        real = os.path.realpath(item)
+        if not any(real.startswith(root + os.sep) for root in roots):
+            return None
+        data, problem = _read_plain(Path(real), ARTIFACT_LIMIT)
+        if problem:
+            return None
+        checked.append({'path': item, 'sha256': hashlib.sha256(data).hexdigest()})
+    return checked
 
 
 def _lines(text, limit):
@@ -1198,6 +1254,53 @@ def _report_line(line):
     return '・' + line.rstrip()
 
 
+# The names Riri reads from a report block (parse.FIELDS, the work-URL fields and their reason).
+def _report_keys():
+    from .parse import FIELDS
+    from .work_urls import URL_FIELDS
+    return set(FIELDS) | set(URL_FIELDS) | {'作業場所URLが取得できない理由'}
+
+
+_FIELD_LIKE = re.compile(r'^\s*([^：:]+)[：:]')
+_BIDI = re.compile('[\u202a-\u202e\u2066-\u2069]')
+
+
+def full_report(text, secrets):
+    """みに's full text for the report (2026-12-02 たかむね決定), as she wrote it except for what
+    must change:
+
+    * line separators become \\n, control and bidi characters a space, trailing spaces and blank
+      lines at both ends go (the read-back compares the text as it was written);
+    * a line Riri would read as a report field (「結果：」「依頼ID：」「作業場所URL：」…) gets 「・」 in
+      front, so みに's words never change the report's ID, reporter, result or URL;
+    * a text longer than REPORT_FULL_LIMIT is cut with FULL_REPORT_CUT;
+    * a text that fails the safety check (a secret, a mention, an odd character) is left out with
+      FULL_REPORT_UNSAFE, and the rest of the report is still delivered.
+
+    Returns '' when there is no full text (an answer from before ``report`` was added)."""
+    if not isinstance(text, str):
+        return ''
+    from .parse import normalize_key
+    keys = _report_keys()
+    lines = []
+    for line in text.splitlines():
+        line = _BIDI.sub(' ', _CONTROL.sub(' ', line)).rstrip()
+        pair = _FIELD_LIKE.match(line)
+        if pair and normalize_key(pair[1]) in keys:
+            line = '・' + line
+        lines.append(line)
+    text = '\n'.join(lines).strip('\n')
+    if not text.strip():
+        return ''
+    if len(text) > REPORT_FULL_LIMIT:
+        text = text[:REPORT_FULL_LIMIT].rstrip() + '\n' + FULL_REPORT_CUT
+    try:
+        compose.assert_safe(text, secrets)
+    except compose.UnsafeContent:
+        return FULL_REPORT_UNSAFE
+    return text
+
+
 def report_body(record, result, secrets):
     answer = result.get('answer') or {}
     summary = _block(answer.get('summary') or result.get('reason') or '（まとめがありません）', 1500)
@@ -1216,7 +1319,10 @@ def report_body(record, result, secrets):
     pairs = sorted((k, v['sha256']) for k, v in mats.items() if isinstance(v, dict) and isinstance(v.get('sha256'), str))
     if pairs:
         ev.insert(len(ev) - 3, '資料=' + str(len(pairs)) + '件:' + sha('\n'.join(k + ' ' + h for k, h in pairs))[:16])
-    artifacts = [_one_line(_lines(str(a), 200)) for a in (answer.get('artifacts') or [])[:8]]
+    hashes = {c['path']: c['sha256'] for c in (result.get('artifacts_checked') or [])
+              if isinstance(c, dict) and isinstance(c.get('path'), str) and isinstance(c.get('sha256'), str)}
+    artifacts = [_one_line(_lines(str(a), 200)) + ('（sha256:' + hashes[a][:12] + '）' if a in hashes else '')
+                 for a in (answer.get('artifacts') or [])[:8]]
     if artifacts:
         ev.append('成果物=' + '、'.join(artifacts))
     unverified = 'Codex（このMacのローカル）の作業結果。内容の正しさは依頼した子が確認する。'
@@ -1231,11 +1337,14 @@ def report_body(record, result, secrets):
         # Stage 1 fix (A): Riri's own decision comes first, whatever みに wrote.
         blockers.insert(0, 'りりの判定：' + _lines(plan['detail'], REPORT_DETAIL_LIMIT))
     project = record['fields'].get('案件ページ', '').strip() or 'なし'
+    full = full_report(answer.get('report'), secrets)
     body = '\n'.join([
         '【完了報告】', '依頼ID：' + record['request_id'], '報告した子：' + NAME, '案件ページ：' + project,
         '作業場所URL：取得できない',
         '作業場所URLが取得できない理由：このMacのローカルプロセスで実行し、共有された会話URLがないため。',
-        '結果：' + result['label'], 'やったこと：\n' + summary, '証拠：' + ' '.join(ev),
+        '結果：' + result['label'], 'やったこと：\n' + summary]
+        + ([FULL_REPORT_HEADING + '\n' + full] if full else []) + [
+        '証拠：' + ' '.join(ev),
         'できなかったこと・未確認：' + unverified,
         'ブロッカー：' + (' '.join(_one_line(b) for b in blockers) or 'なし'),
         '次にやること：' + _one_line(_lines(answer.get('next') or ('依頼した子が結果を確認する' if talked
