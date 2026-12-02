@@ -964,6 +964,18 @@ def plan_for(cfg, case, missing_always, missing_write, fields=None):
 
 
 REQUEST_SKIPPED_SHOWN = 8
+FIX_HEADING = '検証で不合格の指摘が出たとき（直しを求める依頼も同じ）は、指摘を直してから完了報告する：'
+FIX_RULES = (
+    'run の work に写したリポジトリで、対象の版から枝を作って直す。指摘ごとに、落ちる試験を先に足してから直し、'
+    '全部の試験を通す。読む対象の場所（元のリポジトリなど）には書き込まない。',
+    '直したものは git format-patch の形のパッチにして run の out に置き、artifacts に書く。'
+    'push・PR の作成・本番への反映はしない（依頼した子がパッチを確かめてから出す）。',
+    'report には、検証の結果に続けて、指摘ごとに直したこと・足した試験・試験の結果と、パッチのファイル名・元にした版を書く。'
+    '「みにが直した部分は、みにの独立検証ではない」と書く。',
+    '設計や決まりを変えないと直せない指摘と、この run ではできない作業（開発用のサーバーへの反映など）が要る指摘は、'
+    '直さずに直し方の案を書く。',
+    'result は、指摘を全部直して試験が通れば 完了、直さずに残した指摘があれば 一部完了。',
+)
 PROMPT_UNSAFE = '起動文に入る案件の名前か場所に、秘密の値か改行・制御文字が入る（本文は転記しない）'
 
 
@@ -1064,6 +1076,12 @@ def compose_prompt(run, record, plan, listing):
         'artifacts に書いたものは、りりが確かめる。確かめられるのは、この run の out か work に作ったファイルの絶対パスだけ'
         '（ほかのものが入ると「一部完了（成果物を確かめられない）」になる）。',
     ]
+    if not plan['kind'].startswith('報告だけ'):
+        # 2026-12-02 たかむね決定：in every verification by みに, the failing findings are fixed by みに before
+        # the report.  The run gets no new permission: the fix is made inside the run and handed back as a
+        # patch; the requester checks it and pushes / opens the draft PR (みに's fix is not みに's own
+        # independent verification).
+        lines += ['', FIX_HEADING] + ['- ' + item for item in FIX_RULES]
     lines += [
         '',
         '最後の返事は、決まった形の JSON だけにする：run_id は "' + run + '"、final は true、'
