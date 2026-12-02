@@ -150,18 +150,165 @@ def find_case(mini_dir, page_url):
     return {'kind': 'many', 'folder': None, 'reason': '一致する案件が2つ以上ある'}
 
 
-def workplace(*, always_ok, case, stage, write_ok, case_folder_real, write_roots, targets):
+# 2026-12-02 たかむね決定（💚20261202-4・-5 で、依頼文が指した のあ のクローンと記録のフォルダーを、
+# みにが「この run の閲覧範囲外」として読まずに止まった）：依頼文の「手順」「使うもの」に書かれた絶対パスも
+# 読む対象に入れる。条件は、ホームの下に実在すること（リンクの先も同じ条件）、ホームそのもの・ホーム直下の
+# 隠しフォルダー（~/.codex・~/.codex-riri・~/.ssh・~/.config など）・~/Library・~/ヒロインズ㊙️・.env と
+# 名の付くもの・りりの state と .env・run の置き場ではないこと。読むだけで、書ける場所には決して入れない。
+# サンドボックスは変えない（同じ日 たかむね決定「今は変えない」）。
+REQUEST_PATH_FIELDS = ('手順', '使うもの')
+REQUEST_READ_LIMIT = 8
+_PATH_STOP = r'\s（）()「」『』【】〈〉《》<>、。，,：:；;"\'`|'
+# A path starts at "/" or "~/" that does not continue an ASCII word, a URL or another path
+# ("https://…", "main/fix" and "apps/store" are not paths; Japanese right before "/" is allowed,
+# as in 「クローン/…」 right before a home path).  A name with single spaces ("WAIKIKI COFFEE") is taken only when the
+# longer place exists (_with_spaces), so 「~/a と ~/b」 stays two places.
+_REQUEST_PATH = re.compile(r'(?<![A-Za-z0-9_/:.~\-])(~?/[^' + _PATH_STOP + r']+)')
+_NEXT_WORD = re.compile(r' ([^' + _PATH_STOP + r']+)')
+SPACE_WORDS_LIMIT = 4
+_UNPRINTABLE = re.compile('[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\ud800-\udfff]')
+SECRET_NAMES = ('ヒロインズ㊙️',)
+
+
+def _inside(path, root):
+    return path == root or path.startswith(root.rstrip('/') + '/')
+
+
+def _named_problem(path, homes):
+    """Rules on the names in ``path`` alone (as written or resolved)."""
+    parts = Path(path).parts
+    if any(part in SECRET_NAMES or part.startswith('.env') for part in parts):
+        return '秘密の場所'
+    for home in homes:
+        if path == home:
+            return 'ホームそのもの'
+        if _inside(path, home):
+            top = Path(path).relative_to(home).parts[0]
+            if top.startswith('.'):
+                return '隠しフォルダー'
+            if top == 'Library':
+                return '秘密の場所'
+    return ''
+
+
+def _request_path_problem(path, real, home_real, homes, excluded):
+    """Why a place may not be read, or ''.  ``path`` is as written (made absolute), ``real`` resolved."""
+    problem = _named_problem(path, homes) or _named_problem(real, homes)
+    if problem:
+        return problem
+    if not _inside(real, home_real):
+        return 'ホームの外'
+    if any(_inside(real, root) for root in excluded):
+        return '秘密の場所'
+    return ''
+
+
+def _with_spaces(value, end, path_of):
+    """The words after a path that make, with single spaces, a longer place that exists.
+    Returns the extra text ('' if none)."""
+    words, pos = [], end
+    while len(words) < SPACE_WORDS_LIMIT:
+        match = _NEXT_WORD.match(value, pos)
+        if not match or match.group(1).startswith(('/', '~/')):
+            break
+        words.append(match.group(0))
+        pos = match.end()
+    for count in range(len(words), 0, -1):
+        extra = ''.join(words[:count])
+        if os.path.lexists(path_of(value[:end] + extra)):
+            return extra
+    return ''
+
+
+def request_read_targets(fields, *, home, excluded=()):
+    """Places the request names in 「手順」「使うもの」 that a stage-1 run may read.
+
+    Returns ``(targets, skipped)``: ``targets`` are real paths (str) in the order written, without
+    duplicates; ``skipped`` are short notes ``'<path>（<reason>）'`` for paths left out.  ``excluded``
+    are more places never read (Riri's state and .env, the run base, the dedicated Codex home).
+    """
+    home_real = os.path.realpath(home)
+    homes = sorted({home_real, os.path.normpath(os.path.abspath(home))})
+    excluded = [os.path.realpath(p) for p in excluded if p]
+    targets, skipped, seen = [], [], set()
+
+    def skip(note):
+        if note not in skipped:
+            skipped.append(note)
+
+    for name in REQUEST_PATH_FIELDS:
+        value = fields.get(name) if isinstance(fields, dict) else None
+        if not isinstance(value, str):
+            continue
+        pos = 0
+        while True:
+            match = _REQUEST_PATH.search(value, pos)
+            if not match:
+                break
+            start = match.start(1)
+
+            def path_of(text, start=start):
+                cand = text[start:].rstrip('.')
+                return os.path.normpath(os.path.join(home_real, cand[2:]) if cand.startswith('~/') else cand)
+
+            extra = _with_spaces(value, match.end(1), path_of)
+            pos = match.end(1) + len(extra)
+            cand = (match.group(1) + extra).rstrip('.')
+            if _UNPRINTABLE.search(cand):
+                skip('（使えない文字を含む場所）')
+                continue
+            if cand in ('', '/', '~', '~/'):
+                continue
+            path = path_of(value[:pos])
+            real = os.path.realpath(path)
+            exists = os.path.lexists(path)
+            looks_home = cand.startswith('~/') or any(_inside(path, h) for h in homes)
+            # Names first: a secret or hidden place is never read, whether it exists or not.
+            problem = _named_problem(path, homes) or (_request_path_problem(path, real, home_real, homes, excluded)
+                                                      if exists else '')
+            if problem:
+                if exists or looks_home:
+                    skip(cand + '（' + problem + '）')
+                continue
+            if not exists:
+                # Only a place that looks like one under the home folder is worth a note
+                # (a stray "/" in the prose is not).
+                if looks_home:
+                    skip(cand + '（ない）')
+                continue
+            if real in seen:
+                continue
+            if len(targets) >= REQUEST_READ_LIMIT:
+                skip(cand + '（' + str(REQUEST_READ_LIMIT) + 'か所を超えた）')
+                continue
+            seen.add(real)
+            targets.append(real)
+    return targets, skipped
+
+
+def workplace(*, always_ok, case, stage, write_ok, case_folder_real, write_roots, targets, request_reads=()):
     """The 4-2 table.  Returns the row number, read targets, write places and kind.
 
     ``always_ok``: every always-required material was read.
     ``case``: result of ``find_case``.  ``write_ok``: the write-work materials are complete.
     ``targets``: real paths of the work targets named by the case's AGENTS.md.
+    ``request_reads``: real paths named by the request (``request_read_targets``).  They are only
+    ever read: never a write place, at any stage (2026-12-02 たかむね決定).
     """
     roots = {os.path.realpath(r) for r in write_roots}
 
     def under(path):
         real = os.path.realpath(path)
         return any(real == r or real.startswith(r.rstrip('/') + '/') for r in roots)
+
+    def reads(folder):
+        out, seen = [], set()
+        for path in [folder] + list(targets) + list(request_reads):
+            real = os.path.realpath(path)
+            if real not in seen:
+                seen.add(real)
+                out.append(path)
+        return out
 
     if not always_ok:
         folder = case['folder'] if case.get('kind') == 'one' else None
@@ -170,15 +317,15 @@ def workplace(*, always_ok, case, stage, write_ok, case_folder_real, write_roots
         return {'row': 2, 'read': [], 'write': [], 'kind': '報告だけ', 'reason': case.get('reason', '')}
     folder = case['folder']
     if stage == 1:
-        return {'row': 3, 'read': [folder] + list(targets), 'write': [], 'kind': '通常（読むだけ）', 'reason': ''}
+        return {'row': 3, 'read': reads(folder), 'write': [], 'kind': '通常（読むだけ）', 'reason': ''}
     if stage == 2 and write_ok and under(case_folder_real):
         allowed = [t for t in targets if under(t)]
         blocked = [t for t in targets if not under(t)]
-        return {'row': 4, 'read': [folder] + list(targets), 'write': [case_folder_real] + allowed,
+        return {'row': 4, 'read': reads(folder), 'write': [case_folder_real] + allowed,
                 'kind': '通常', 'reason': '', 'blocked_targets': blocked}
     if stage == 2:
         why = '資料不足' if not write_ok else '許可外'
-        return {'row': 5, 'read': [folder] + list(targets), 'write': [], 'kind': '報告だけ', 'reason': why}
+        return {'row': 5, 'read': reads(folder), 'write': [], 'kind': '報告だけ', 'reason': why}
     return {'row': 6, 'read': [], 'write': [], 'kind': '報告だけ', 'reason': '判定不能'}
 
 
