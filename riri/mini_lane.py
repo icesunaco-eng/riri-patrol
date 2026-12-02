@@ -61,7 +61,7 @@ from . import compose
 from .errors import (PatrolError, RequestIncomplete, SafetyError, StatusMissing, StopRequested,
                      TimeBudgetExceeded, UnsafeContent)
 from .mini_plan import (PAGE_FIELD_EXTRA_URL, PAGE_FIELD_MANY, URL_TOKEN, find_case, materials_changed, page_field_id,
-                        page_id_of, workplace)
+                        page_id_of, request_read_targets, workplace)
 from .mini_run import MANUAL_END_BY, RunStore, end_evidence_counts, process_start, read_plain, receipt_state
 from .models import REPORT_PAGES
 from .parse import REPORT_NUMBERED_STEP_RE, mention_value
@@ -933,20 +933,37 @@ def report_only_detail(case, missing_always, why=None):
     return '。'.join(parts)
 
 
-def plan_for(cfg, case, missing_always, missing_write):
+def request_reads(cfg, fields):
+    """2026-12-02 たかむね決定：the places the request names in 「手順」「使うもの」, read only
+    (mini_plan.request_read_targets).  Riri's state and .env, the run base and the dedicated
+    Codex home are never among them, wherever they are configured."""
+    root = Path(cfg.root)
+    return request_read_targets(fields or {}, home=str(home()),
+                                excluded=[str(root / 'state'), str(root / '.env'),
+                                          str(run_base(cfg)), str(codex_home(cfg))])
+
+
+def plan_for(cfg, case, missing_always, missing_write, fields=None):
     if cfg.mini_stage == 2 and 'targets' not in missing_write:
         # Review M5: the work-target instructions of the case are not read yet, so stage 2
         # never writes (table row 5, 資料不足) until that material exists.
         missing_write = list(missing_write) + ['targets']
     folder_real = os.path.realpath(case['folder']) if case.get('folder') else ''
+    reads, skipped = request_reads(cfg, fields)
     plan = workplace(always_ok=not missing_always, case=case, stage=cfg.mini_stage,
                      write_ok=not missing_write, case_folder_real=folder_real,
-                     write_roots=list(cfg.mini_write_roots), targets=[])
+                     write_roots=list(cfg.mini_write_roots), targets=[], request_reads=reads)
+    if plan['row'] in (3, 4, 5):
+        # Which of the places to read came from the request, and the ones left out (with why),
+        # for the prompt.  Not part of DECISION_KEYS: the places themselves are in 'read'.
+        plan['request_reads'] = [p for p in reads if str(p) in {str(x) for x in plan['read']}]
+        plan['request_skipped'] = list(skipped)
     if plan['row'] in (1, 2):
         plan['detail'] = report_only_detail(case, missing_always, case.get('missing_why'))
     return plan
 
 
+REQUEST_SKIPPED_SHOWN = 8
 PROMPT_UNSAFE = '起動文に入る案件の名前か場所に、秘密の値か改行・制御文字が入る（本文は転記しない）'
 
 
@@ -1014,6 +1031,18 @@ def compose_prompt(run, record, plan, listing):
         '読む対象：' + ('、'.join(str(p) for p in plan['read']) or 'なし'),
         '書ける場所（ほかに run の work・out・一時領域）：' + ('、'.join(str(p) for p in plan['write']) or 'なし'),
     ]
+    # 2026-12-02 たかむね決定（💚20261202-4・-5）：the places the request names are read targets too.
+    if plan.get('request_reads'):
+        lines.append('読む対象のうち、案件フォルダーのほかは、依頼文の「手順」「使うもの」に書かれた場所。'
+                     'どれも読むだけで、書き込まない（試すときは run の work に写してから）。')
+        lines.append('読む対象の中でも、.env・鍵・トークンなど秘密の入ったファイルは開かない・写さない'
+                     '（写すときは git clone などで、.env を写さない）。')
+    skipped = plan.get('request_skipped') or []
+    if skipped:
+        shown = skipped[:REQUEST_SKIPPED_SHOWN]
+        more = '、ほか' + str(len(skipped) - len(shown)) + 'か所' if len(skipped) > len(shown) else ''
+        lines.append('依頼文にあるが、りりが読む対象に入れなかった場所（読まない）：' + '、'.join(shown) + more + '。'
+                     'その場所がないと作業できないときは、blockers に書いて止める。')
     if plan['kind'].startswith('報告だけ'):
         lines.append('この依頼は「報告だけ」（理由：' + (plan.get('reason') or '不明') + '）。対象に関わる作業はせず、候補と理由を書いて止める。')
         if plan.get('detail'):
@@ -2397,7 +2426,7 @@ def prepare_and_spawn(patrol, store, record, req, notion, popen, at):
     cfg = patrol.config
     run = record['run_id']
     materials, case, missing_always, missing_write = gather(cfg, record, req.text, notion)
-    plan = plan_for(cfg, case, missing_always, missing_write)
+    plan = plan_for(cfg, case, missing_always, missing_write, record.get('fields'))
     try:
         folder, prompt_hash = freeze(cfg, run, record, materials, plan)
     except UnsafeContent as exc:
@@ -2419,7 +2448,7 @@ def prepare_and_spawn(patrol, store, record, req, notion, popen, at):
         return None
     again, case_again, miss_again, miss_write_again = gather(cfg, record, again_req.text, notion)
     changed = materials_changed(fixed, {name: item['sha256'] for name, item in again.items()})
-    if not changed and decision_changed(plan, plan_for(cfg, case_again, miss_again, miss_write_again)):
+    if not changed and decision_changed(plan, plan_for(cfg, case_again, miss_again, miss_write_again, record.get('fields'))):
         changed = [DECISION_CHANGED]
     if changed:
         count_attempt(store, run, '資料が変わった（' + '、'.join(changed[:3]) + '）')
@@ -2542,7 +2571,7 @@ def run_supervisor(cfg, run, notion=None):
                     if (changed or miss_always != record.get('missing_always')
                             or miss_write != record.get('missing_write')):
                         kind, detail = 'materials', '、'.join(changed) or '欠けている資料が変わった'
-                    elif decision_changed(record.get('plan') or {}, plan_for(fresh, case_again, miss_always, miss_write)):
+                    elif decision_changed(record.get('plan') or {}, plan_for(fresh, case_again, miss_always, miss_write, record.get('fields'))):
                         # 💚20261201-1 (指摘2): the same names missing for another reason (台帳外 →
                         # 読めない) or another case result: the frozen 「りりの判定」 is stale.
                         kind, detail, changed = 'materials', DECISION_CHANGED, [DECISION_CHANGED]
@@ -2633,7 +2662,8 @@ def launch_files_check(cfg, record):
         if record.get(key) != expected:
             return 'files', key + ' が決まった場所でない', None
     case = find_case(local_dir(cfg), record['fields'].get('案件ページ', ''))
-    plan = plan_for(cfg, case, record.get('missing_always') or [], record.get('missing_write') or [])
+    plan = plan_for(cfg, case, record.get('missing_always') or [], record.get('missing_write') or [],
+                    record.get('fields'))
     saved = record.get('plan') or {}
     # Notion-derived detail was already checked above. Recheck everything the final
     # local lookup can prove, including the read paths in a Stage 1 plan.
